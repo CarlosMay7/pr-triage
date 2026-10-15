@@ -10,6 +10,8 @@ import { GitSandbox } from './git-sandbox.js';
 import { assertValidGitRef, BatchMergeCoordinator, MergeTask } from './batch-merge.js';
 import { PathPruner, PrunerOptions } from './pruner.js';
 
+import { MergeTrainGrouper } from './train-grouper.js';
+
 export interface AnalyzerOptions extends PrunerOptions {
   upstreamRepo: string;
   staleThreshold?: number;
@@ -294,13 +296,37 @@ export class TriageAnalyzer {
       }
     }
 
+    // -------------------------------------------------------------
+    // FASE 3: Merge Train Grouping & Cumulative Validation
+    // -------------------------------------------------------------
+    const grouper = new MergeTrainGrouper(this.runner, this.sandbox);
+    const prModifiedFiles = new Map<number, string[]>();
+    for (const [prNum, prof] of profiles.entries()) {
+      prModifiedFiles.set(prNum, prof.modifiedFiles);
+    }
+
+    const mergeCandidateNumbers = cleanPrNumbers.filter((n) => {
+      const diag = diagnosticsMap.get(n);
+      return diag && !diag.isNoOp;
+    });
+
+    const mergeTrains = await grouper.computeMergeTrains({
+      baseRefName,
+      baseSha,
+      baseTreeOid,
+      prNumbers: mergeCandidateNumbers,
+      prTrees: cleanPRTrees,
+      prModifiedFiles,
+      pairMatrix,
+    });
+
     return {
       baseRefName,
       baseSha,
       baseTreeOid,
       diagnostics: Array.from(diagnosticsMap.values()),
       pairMatrix,
-      mergeTrains: [], // Populated by TrainGrouper in Hito 6
+      mergeTrains,
     };
   }
 }
