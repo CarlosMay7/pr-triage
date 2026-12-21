@@ -7,11 +7,6 @@
   "bin": {
     "pr-triage": "./dist/cli/index.js"
   },
-  "scripts": {
-    "build": "tsc",
-    "test": "vitest run",
-    "test:watch": "vitest"
-  },
   "keywords": [
     "git",
     "github-action",
@@ -22,6 +17,32 @@
   ],
   "author": "Carlos May",
   "license": "MIT",
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CarlosMay7/pr-triage.git"
+  },
+  "homepage": "https://github.com/CarlosMay7/pr-triage#readme",
+  "bugs": {
+    "url": "https://github.com/CarlosMay7/pr-triage/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run build && npm test"
+  },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "typescript": "^5.7.0",
