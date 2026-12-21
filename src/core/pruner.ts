@@ -12,9 +12,30 @@ export interface PairPruneResult {
   collisionTypes: Array<'file_overlap' | 'file_dir_collision' | 'vanished_dir_collision'>;
 }
 
+interface CompiledPattern {
+  regex: RegExp;
+  matchBasename: boolean;
+}
+
+function compileHotFilePattern(pattern: string): CompiledPattern {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const regexStr = escaped
+    .replace(/\*\*\//g, '\0GLOBSTAR_SLASH\0')
+    .replace(/\*\*/g, '\0GLOBSTAR\0')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/\0GLOBSTAR_SLASH\0/g, '(?:.*/)?')
+    .replace(/\0GLOBSTAR\0/g, '.*');
+  return {
+    regex: new RegExp(`^${regexStr}$`),
+    matchBasename: !pattern.includes('/'),
+  };
+}
+
 export class PathPruner {
   private readonly runner: GitRunner;
   private readonly options: Required<PrunerOptions>;
+  private readonly hotFileMatchers: CompiledPattern[];
   // Cache of directory file counts for base trees: Map<baseTreeOid, Map<dirPath, fileCount>>
   private readonly baseDirCountsCache = new Map<string, Map<string, number>>();
 
@@ -24,6 +45,16 @@ export class PathPruner {
       maxFilesPerPR: options?.maxFilesPerPR ?? 500,
       ignoreHotFiles: options?.ignoreHotFiles ?? [],
     };
+    this.hotFileMatchers = this.options.ignoreHotFiles.map(compileHotFilePattern);
+  }
+
+  private isIgnoredHotFile(filePath: string): boolean {
+    if (this.hotFileMatchers.length === 0) return false;
+    const slashIdx = filePath.lastIndexOf('/');
+    const basename = slashIdx === -1 ? filePath : filePath.slice(slashIdx + 1);
+    return this.hotFileMatchers.some((m) =>
+      m.matchBasename ? m.regex.test(basename) : m.regex.test(filePath)
+    );
   }
 
   /**
@@ -34,7 +65,18 @@ export class PathPruner {
     if (cached) return cached;
 
     const counts = new Map<string, number>();
-    const { stdout } = await this.runner.exec(['ls-tree', '-r', '--name-only', '-z', baseTreeOid]);
+    const { stdout, stderr, exitCode } = await this.runner.exec([
+      'ls-tree',
+      '-r',
+      '--name-only',
+      '-z',
+      baseTreeOid,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `git ls-tree failed for ${baseTreeOid} (exit ${exitCode}): ${stderr.trim()}`
+      );
+    }
 
     if (!stdout) {
       this.baseDirCountsCache.set(baseTreeOid, counts);
@@ -64,7 +106,7 @@ export class PathPruner {
   ): Promise<PRPathProfile> {
     const baseCounts = await this.getBaseDirCounts(baseTreeOid);
 
-    const { stdout } = await this.runner.exec([
+    const { stdout, stderr, exitCode } = await this.runner.exec([
       'diff-tree',
       '-r',
       '--name-status',
@@ -72,6 +114,11 @@ export class PathPruner {
       baseTreeOid,
       prTreeOid,
     ]);
+    if (exitCode !== 0) {
+      throw new Error(
+        `git diff-tree failed for ${baseTreeOid}..${prTreeOid} (exit ${exitCode}): ${stderr.trim()}`
+      );
+    }
 
     const modifiedFilesSet = new Set<string>();
     const parentDirsSet = new Set<string>();
@@ -85,6 +132,7 @@ export class PathPruner {
         const status = tokens[i++];
         if (!status) break;
 
+        // Defensive: without -M, diff-tree emits D + A; kept in case rename/copy detection is enabled.
         const isRenameOrCopy = status.startsWith('R') || status.startsWith('C');
         if (isRenameOrCopy) {
           const srcPath = tokens[i++];
@@ -94,9 +142,11 @@ export class PathPruner {
             modifiedFilesSet.add(srcPath);
             modifiedFilesSet.add(dstPath);
 
-            // Removed from src
-            for (const d of this.computeParentDirs(srcPath)) {
-              removedCountByDir.set(d, (removedCountByDir.get(d) ?? 0) + 1);
+            // Only renames remove the source file; copies leave srcPath intact
+            if (status.startsWith('R')) {
+              for (const d of this.computeParentDirs(srcPath)) {
+                removedCountByDir.set(d, (removedCountByDir.get(d) ?? 0) + 1);
+              }
             }
             // Added to dst
             for (const d of this.computeParentDirs(dstPath)) {
@@ -166,16 +216,29 @@ export class PathPruner {
 
     const collisionTypes: Array<'file_overlap' | 'file_dir_collision' | 'vanished_dir_collision'> = [];
 
-    // Filter out ignored hot files if checking overlap
-    const filesA = new Set(
-      profileA.modifiedFiles.filter((f) => !this.options.ignoreHotFiles.includes(f))
-    );
-    const filesB = new Set(
-      profileB.modifiedFiles.filter((f) => !this.options.ignoreHotFiles.includes(f))
-    );
+    // Filter out ignored hot files (and derive matching parentDirs when filtering is active)
+    const hasHotFilter = this.hotFileMatchers.length > 0;
+    const filesA = new Set<string>();
+    const filesB = new Set<string>();
+    const parentsA = hasHotFilter ? new Set<string>() : new Set(profileA.parentDirs);
+    const parentsB = hasHotFilter ? new Set<string>() : new Set(profileB.parentDirs);
 
-    const parentsA = new Set(profileA.parentDirs);
-    const parentsB = new Set(profileB.parentDirs);
+    for (const f of profileA.modifiedFiles) {
+      if (!hasHotFilter || !this.isIgnoredHotFile(f)) {
+        filesA.add(f);
+        if (hasHotFilter) {
+          for (const d of this.computeParentDirs(f)) parentsA.add(d);
+        }
+      }
+    }
+    for (const f of profileB.modifiedFiles) {
+      if (!hasHotFilter || !this.isIgnoredHotFile(f)) {
+        filesB.add(f);
+        if (hasHotFilter) {
+          for (const d of this.computeParentDirs(f)) parentsB.add(d);
+        }
+      }
+    }
 
     const vanishedA = new Set(profileA.vanishedDirs);
     const vanishedB = new Set(profileB.vanishedDirs);

@@ -126,4 +126,127 @@ describe('PathPruner v3 with vanishedDirs (Test 3 from RFC v3.0)', () => {
     expect(result.shouldEvaluate).toBe(false);
     expect(result.reason).toBe('mega_pr');
   });
+
+  it('does not mark a directory as vanished on partial move', async () => {
+    fixture.commitFile('src/foo/old1.ts', '1\n', 'init old1');
+    fixture.commitFile('src/foo/old2.ts', '2\n', 'init old2');
+    const baseTreeOid = fixture.getTreeOid('main');
+
+    fixture.createBranch('pr-partial', 'main');
+    fixture.checkout('pr-partial');
+    fixture.renameFile('src/foo/old1.ts', 'src/bar/old1.ts', 'move only old1');
+    const prTreeOid = fixture.getTreeOid('pr-partial');
+
+    const profile = await pruner.buildProfile(1, baseTreeOid, prTreeOid);
+    expect(profile.vanishedDirs).not.toContain('src/foo');
+  });
+
+  it('detects file_dir_collision when one PR replaces a path with a directory', () => {
+    const profileA = {
+      prNumber: 1,
+      modifiedFiles: ['src/foo'],
+      parentDirs: ['src'],
+      vanishedDirs: [],
+    };
+    const profileB = {
+      prNumber: 2,
+      modifiedFiles: ['src/foo/bar.ts'],
+      parentDirs: ['src', 'src/foo'],
+      vanishedDirs: [],
+    };
+
+    const result = pruner.evaluatePair(profileA, profileB);
+    expect(result.shouldEvaluate).toBe(true);
+    expect(result.reason).toBe('candidate');
+    expect(result.collisionTypes).toContain('file_dir_collision');
+  });
+
+  it('ignores hot files by exact path and glob pattern (including parentDirs filtering)', () => {
+    const hotPruner = new PathPruner(runner, {
+      ignoreHotFiles: ['*.lock', 'pnpm-lock.yaml', 'src/gen/*.ts'],
+    });
+    const profileA = {
+      prNumber: 1,
+      modifiedFiles: ['Cargo.lock', 'packages/a/pnpm-lock.yaml', 'src/gen/api.ts'],
+      parentDirs: ['packages', 'packages/a', 'src', 'src/gen'],
+      vanishedDirs: [],
+    };
+    const profileB = {
+      prNumber: 2,
+      modifiedFiles: ['Cargo.lock', 'packages/a/pnpm-lock.yaml', 'src/gen/api.ts'],
+      parentDirs: ['packages', 'packages/a', 'src', 'src/gen'],
+      vanishedDirs: ['src/gen'],
+    };
+
+    const pruned = hotPruner.evaluatePair(profileA, profileB);
+    expect(pruned.shouldEvaluate).toBe(false);
+    expect(pruned.reason).toBe('pruned');
+
+    // Non-ignored file still triggers candidate evaluation
+    const profileC = {
+      prNumber: 3,
+      modifiedFiles: ['src/app.ts', 'Cargo.lock'],
+      parentDirs: ['src'],
+      vanishedDirs: [],
+    };
+    const profileD = {
+      prNumber: 4,
+      modifiedFiles: ['src/app.ts', 'Cargo.lock'],
+      parentDirs: ['src'],
+      vanishedDirs: [],
+    };
+    const candidate = hotPruner.evaluatePair(profileC, profileD);
+    expect(candidate.shouldEvaluate).toBe(true);
+    expect(candidate.collisionTypes).toEqual(['file_overlap']);
+  });
+
+  it('throws and does not poison cache when ls-tree or diff-tree exits non-zero', async () => {
+    let calls = 0;
+    const mockRunner = {
+      exec: async (args: string[]) => {
+        calls++;
+        if (args[0] === 'ls-tree' && calls === 1) {
+          return { stdout: '', stderr: 'fatal: not a tree object', exitCode: 128 };
+        }
+        if (args[0] === 'ls-tree') {
+          return { stdout: 'src/a/file.ts\0', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: 'fatal: bad object', exitCode: 128 };
+      },
+    } as unknown as GitRunner;
+
+    const mockPruner = new PathPruner(mockRunner);
+    await expect(mockPruner.getBaseDirCounts('bad-oid')).rejects.toThrow(/ls-tree/);
+    // Second call must retry (not return cached empty map)
+    const counts = await mockPruner.getBaseDirCounts('bad-oid');
+    expect(counts.get('src/a')).toBe(1);
+
+    await expect(mockPruner.buildProfile(1, 'bad-oid', 'bad-pr')).rejects.toThrow(/diff-tree/);
+  });
+
+  it('parses defensive R/C status tokens from diff-tree output', async () => {
+    const mockRunner = {
+      exec: async (args: string[]) => {
+        if (args[0] === 'ls-tree') {
+          return { stdout: 'src/old/a.ts\0src/kept/b.ts\0', stderr: '', exitCode: 0 };
+        }
+        return {
+          stdout: 'R100\0src/old/a.ts\0src/new/a.ts\0C100\0src/kept/b.ts\0src/copy/b.ts\0',
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    } as unknown as GitRunner;
+
+    const mockPruner = new PathPruner(mockRunner);
+    const profile = await mockPruner.buildProfile(1, 'base', 'pr');
+    expect(profile.modifiedFiles).toEqual([
+      'src/copy/b.ts',
+      'src/kept/b.ts',
+      'src/new/a.ts',
+      'src/old/a.ts',
+    ]);
+    expect(profile.vanishedDirs).toContain('src/old');
+    expect(profile.vanishedDirs).not.toContain('src/kept');
+  });
 });
