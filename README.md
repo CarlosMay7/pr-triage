@@ -41,6 +41,10 @@ src/
 │   ├── pruner.ts              # PathPruner v3 with vanishedDirs heuristics
 │   ├── train-grouper.ts       # Greedy graph coloring & cumulative verification
 │   └── analyzer.ts            # Phase 1, Phase 2, and PR relationship hierarchy
+├── github/                    # GitHub GraphQL ingestion & ref fetcher
+│   ├── graphql-client.ts      # Paginated open PR GraphQL client
+│   ├── ref-ingester.ts        # Explicit refspec fetch, mismatch check & cleanup
+│   └── index.ts               # GitHub module exports
 ├── formatters/
 │   ├── markdown.ts            # Sanitized Markdown for GitHub Step Summary
 │   └── console.ts             # Pretty CLI output for local terminal
@@ -80,7 +84,7 @@ npm run build
 
 ## Verification Test Matrix
 
-All 8 tests specified in the RFC v3.0 run against real ephemeral Git repositories created on disk:
+The following RFC v3.0 verification suites currently run against real ephemeral Git repositories created on disk (Tests 1, 2, and 8 are planned):
 
 | Test | Suite | Verifies |
 |---|---|---|

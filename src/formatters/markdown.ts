@@ -1,34 +1,78 @@
-import { BaseBranchReport, TriageReport } from '../types.js';
+import { TriageReport } from '../types.js';
+
+export const GITHUB_COMMENT_MAX_LENGTH = 65_536;
+export const GITHUB_STEP_SUMMARY_MAX_BYTES = 1_048_576;
+
+export interface MarkdownFormatOptions {
+  maxLength?: number;
+}
 
 export class MarkdownFormatter {
   /**
-   * Sanitizes user-generated strings (titles, branch names, authors)
-   * to avoid unintended @mentions and Markdown injection.
+   * Sanitizes user-generated strings (titles, branch names, authors, messages)
+   * to avoid unintended @mentions, raw HTML, and Markdown injection.
    */
   public static sanitize(text: string | null | undefined): string {
     if (!text) return '';
     return text
-      // Replace @ with zero-width space to prevent accidental mention pings
+      // Replace ASCII control chars (CR, LF, TAB, etc.) with spaces
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      // Escape backslashes first to prevent trailing-backslash pipe breakouts
+      .replace(/\\/g, '\\\\')
+      // Escape HTML angle brackets to block raw HTML / </details> / <img> injection
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      // Escape Markdown metacharacters (links, images, emphasis, code spans, tables)
+      .replace(/([`[\]()*_~|])/g, '\\$1')
+      // Neutralize @mentions with a zero-width space
       .replace(/@/g, '@\u200b')
-      // Escape pipe characters to protect markdown tables
-      .replace(/\|/g, '\\|')
-      // Strip control chars
-      .replace(/[\r\n\t]+/g, ' ')
       .trim();
   }
 
-  public static formatReport(report: TriageReport): string {
+  /**
+   * Sanitizes text intended to be wrapped inside an inline Markdown code span.
+   * Strips backticks and control chars, escapes backslashes/pipes/HTML, and neutralizes @mentions.
+   */
+  public static sanitizeCode(text: string | null | undefined): string {
+    if (!text) return '';
+    return text
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\\/g, '\\\\')
+      .replace(/`/g, '')
+      .replace(/\|/g, '\\|')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/@/g, '@\u200b')
+      .trim();
+  }
+
+  public static formatReport(report: TriageReport, options?: MarkdownFormatOptions): string {
+    const maxLength = options?.maxLength ?? GITHUB_COMMENT_MAX_LENGTH;
     const lines: string[] = [];
 
-    lines.push(`# 🚦 PR Triage Report: \`${MarkdownFormatter.sanitize(report.repo)}\``);
+    lines.push(`# 🚦 PR Triage Report: \`${MarkdownFormatter.sanitizeCode(report.repo)}\``);
     lines.push('');
     lines.push(
-      `> Generado en **${report.executionTimeMs} ms** con **Git ${report.gitVersion}** (\`${report.gitExecutionMode}\`) el ${report.timestamp}.`
+      `> Generado en **${report.executionTimeMs} ms** con **Git ${MarkdownFormatter.sanitize(report.gitVersion)}** (\`${MarkdownFormatter.sanitizeCode(report.gitExecutionMode)}\`) el ${MarkdownFormatter.sanitize(report.timestamp)}.`
     );
     lines.push('');
 
+    if (report.partial || report.skippedPRs.length > 0) {
+      const skippedList =
+        report.skippedPRs.length > 0
+          ? ` Omitidos: ${report.skippedPRs
+              .map((s) => `#${s.prNumber} (${MarkdownFormatter.sanitize(s.reason)})`)
+              .join(', ')}.`
+          : '';
+      lines.push(
+        `> ⚠️ **Reporte parcial**${report.partial ? ' (presupuesto de tiempo alcanzado)' : ''}.${skippedList}`
+      );
+      lines.push('');
+    }
+
     for (const [baseRef, baseReport] of Object.entries(report.reportsByBase)) {
-      lines.push(`## Rama Base: \`${MarkdownFormatter.sanitize(baseRef)}\``);
+      const safeBaseRef = MarkdownFormatter.sanitizeCode(baseRef);
+      lines.push(`## Rama Base: \`${safeBaseRef}\``);
       lines.push('');
 
       // Summary badges / metrics
@@ -66,8 +110,10 @@ export class MarkdownFormatter {
           statusBadge = '✅ Limpio';
         } else if (diag.baseEvaluation.status === 'conflict') {
           statusBadge = `💥 **Conflicto** (${diag.baseEvaluation.conflicts.length} archivos)`;
+        } else if (diag.baseEvaluation.status === 'timeout') {
+          statusBadge = `⏱️ **Timeout** (${diag.baseEvaluation.timeoutMs} ms)`;
         } else if (diag.baseEvaluation.status === 'error') {
-          statusBadge = `⚠️ Error: ${diag.baseEvaluation.reason}`;
+          statusBadge = `⚠️ Error: ${MarkdownFormatter.sanitize(diag.baseEvaluation.reason)}`;
         }
 
         const commitsInfo = `+${diag.commitsAheadOfBase} / -${diag.commitsBehindBase}`;
@@ -102,18 +148,18 @@ export class MarkdownFormatter {
 
       if (crossConflicts.length > 0) {
         lines.push('### 💥 Conflictos Cruzados entre PRs Abiertos');
-        lines.push('> Estos PRs son compatibles individualmente con `main`, pero si uno se aprueba, el otro entrará en conflicto.');
+        lines.push(`> Estos PRs son compatibles individualmente con \`${safeBaseRef}\`, pero si uno se aprueba, el otro entrará en conflicto.`);
         lines.push('');
         lines.push('| Par de PRs | Categoría | Archivos en Conflicto | Detalle |');
-        lines.push('|---|---|---|---|');
+        lines.push('|---|---|---|');
 
         for (const pair of crossConflicts) {
           if (pair.status.state !== 'evaluated' || pair.status.evaluation.status !== 'conflict') continue;
           const pairLabel = `#${pair.prA} ⚔️ #${pair.prB}`;
           const conflicts = pair.status.evaluation.conflicts;
-          const categories = Array.from(new Set(conflicts.map((c) => c.category))).join(', ');
+          const categories = Array.from(new Set(conflicts.map((c) => MarkdownFormatter.sanitizeCode(c.category)))).join(', ');
           const files = Array.from(new Set(conflicts.flatMap((c) => c.paths)))
-            .map((f) => `\`${f}\``)
+            .map((f) => `\`${MarkdownFormatter.sanitizeCode(f)}\``)
             .join(', ');
           const detail = conflicts.map((c) => c.message).join('; ');
 
@@ -130,12 +176,13 @@ export class MarkdownFormatter {
 
         for (let i = 0; i < baseReport.mergeTrains.length; i++) {
           const train = baseReport.mergeTrains[i];
-          const prList = train.orderedPrNumbers.map((n) => `**#${n}**`).join(' → ');
+          const prListHtml = train.orderedPrNumbers.map((n) => `<b>#${n}</b>`).join(' → ');
+          const prListMd = train.orderedPrNumbers.map((n) => `**#${n}**`).join(' → ');
           lines.push(`<details>`);
-          lines.push(`<summary><b>Lote ${i + 1} (${train.groupId})</b>: ${train.orderedPrNumbers.length} PRs (${prList})</summary>`);
+          lines.push(`<summary><b>Lote ${i + 1} (${MarkdownFormatter.sanitize(train.groupId)})</b>: ${train.orderedPrNumbers.length} PRs (${prListHtml})</summary>`);
           lines.push('');
-          lines.push(`- **Orden de Fusión:** ${prList}`);
-          lines.push(`- **Tree OID Resultante:** \`${train.combinedTreeOid}\``);
+          lines.push(`- **Orden de Fusión:** ${prListMd}`);
+          lines.push(`- **Tree OID Resultante:** \`${MarkdownFormatter.sanitizeCode(train.combinedTreeOid)}\``);
           lines.push(`- **Archivos Modificados:** ${train.touchedFilesCount}`);
           lines.push(`- **Verificado por Cadena Real:** ${train.verifiedByRealCommitChain ? 'Sí ✅' : 'No ❌'}`);
           lines.push(`</details>`);
@@ -144,6 +191,30 @@ export class MarkdownFormatter {
       }
     }
 
-    return lines.join('\n');
+    return MarkdownFormatter.truncateSafely(lines.join('\n'), maxLength);
+  }
+
+  private static truncateSafely(markdown: string, maxLength: number): string {
+    if (markdown.length <= maxLength) return markdown;
+
+    const notice = `\n\n> ⚠️ Output truncated to fit platform size limit (${maxLength} chars).`;
+    const budget = Math.max(0, maxLength - notice.length);
+    const slice = markdown.slice(0, budget);
+    const lastNewline = slice.lastIndexOf('\n');
+    let kept = lastNewline > 0 ? slice.slice(0, lastNewline) : slice;
+
+    // Close any unclosed <details> tags introduced before truncation
+    const openCount = (kept.match(/<details>/g) ?? []).length;
+    const closeCount = (kept.match(/<\/details>/g) ?? []).length;
+    const unclosed = Math.max(0, openCount - closeCount);
+    const closingTags = unclosed > 0 ? '\n' + '</details>\n'.repeat(unclosed) : '';
+
+    const suffix = closingTags + notice;
+    if (kept.length + suffix.length > maxLength) {
+      kept = kept.slice(0, Math.max(0, maxLength - suffix.length));
+    }
+
+    const result = kept + suffix;
+    return result.length <= maxLength ? result : result.slice(0, maxLength);
   }
 }
