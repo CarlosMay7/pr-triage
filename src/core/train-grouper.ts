@@ -9,6 +9,10 @@ export interface TrainGrouperOptions {
   verifyWithRealCommitChain?: boolean;
   executionMode?: GitExecutionMode;
   timeoutMs?: number;
+  concurrency?: number;
+  deadlineMs?: number;
+  now?: () => number;
+  onBudgetExceeded?: () => void;
 }
 
 export interface RealCommitChainVerificationResult {
@@ -18,15 +22,41 @@ export interface RealCommitChainVerificationResult {
   evaluation?: MergeEvaluation;
 }
 
+function isTimeoutError(err: unknown): boolean {
+  return err instanceof Error && /timed out/i.test(err.message);
+}
+
 export class MergeTrainGrouper {
   private readonly runner: GitRunner;
   private readonly sandbox: GitSandbox;
   private readonly options: TrainGrouperOptions;
+  private readonly now: () => number;
 
   constructor(runner: GitRunner, sandbox: GitSandbox, options?: TrainGrouperOptions) {
     this.runner = runner;
     this.sandbox = sandbox;
     this.options = options ?? {};
+    this.now = options?.now ?? Date.now;
+  }
+
+  private isBudgetExceeded(deadlineMs?: number): boolean {
+    const effectiveDeadline = deadlineMs ?? this.options.deadlineMs;
+    return effectiveDeadline !== undefined && this.now() >= effectiveDeadline;
+  }
+
+  private remainingTimeoutMs(
+    overrideTimeoutMs?: number,
+    overrideDeadlineMs?: number
+  ): number | undefined {
+    const deadline = overrideDeadlineMs ?? this.options.deadlineMs;
+    const baseTimeout = overrideTimeoutMs ?? this.options.timeoutMs;
+    if (deadline !== undefined) {
+      const remaining = Math.max(0, deadline - this.now());
+      return baseTimeout !== undefined && baseTimeout > 0
+        ? Math.min(baseTimeout, remaining)
+        : remaining;
+    }
+    return baseTimeout;
   }
 
   /**
@@ -98,6 +128,9 @@ export class MergeTrainGrouper {
       cwd: this.sandbox.repoDir,
       sandbox: this.sandbox,
       timeoutMs: this.options.timeoutMs,
+      concurrency: this.options.concurrency,
+      deadlineMs: this.options.deadlineMs,
+      now: this.options.now,
     });
 
     const finalCandidates: MergeTrainCandidate[] = [];
@@ -106,7 +139,11 @@ export class MergeTrainGrouper {
     const getOrCreateSyntheticCommit = async (treeOid: string): Promise<string> => {
       const existing = syntheticCommitByTree.get(treeOid);
       if (existing) return existing;
-      const commitSha = await this.runner.commitTree(treeOid, [baseSha], 'triage-proj');
+      const timeout = this.remainingTimeoutMs();
+      if (this.options.deadlineMs !== undefined && (timeout ?? 0) <= 0) {
+        throw new Error('Git command timed out after 0ms: time budget exceeded');
+      }
+      const commitSha = await this.runner.commitTree(treeOid, [baseSha], 'triage-proj', timeout);
       syntheticCommitByTree.set(treeOid, commitSha);
       return commitSha;
     };
@@ -116,27 +153,64 @@ export class MergeTrainGrouper {
 
       const verifiedTrainPrs: number[] = [train[0]];
       let currentTree = prTrees.get(train[0])!;
-      let currentBranch =
-        useFallback && train.length > 1
-          ? await getOrCreateSyntheticCommit(currentTree)
-          : currentTree;
+      let currentBranch = currentTree;
+      let startIndex = 1;
 
-      for (let i = 1; i < train.length; i++) {
+      if (useFallback && train.length > 1) {
+        if (this.isBudgetExceeded()) {
+          this.options.onBudgetExceeded?.();
+          expelledPrs.push(...train.slice(1));
+          startIndex = train.length;
+        } else {
+          try {
+            currentBranch = await getOrCreateSyntheticCommit(currentTree);
+          } catch (err) {
+            if (isTimeoutError(err)) {
+              this.options.onBudgetExceeded?.();
+              expelledPrs.push(...train.slice(1));
+              startIndex = train.length;
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      for (let i = startIndex; i < train.length; i++) {
+        if (this.isBudgetExceeded()) {
+          this.options.onBudgetExceeded?.();
+          expelledPrs.push(...train.slice(i));
+          break;
+        }
+
         const nextPr = train[i];
         const nextTree = prTrees.get(nextPr)!;
-        const nextBranch = useFallback
-          ? await getOrCreateSyntheticCommit(nextTree)
-          : nextTree;
+        let nextBranch = nextTree;
+        if (useFallback) {
+          try {
+            nextBranch = await getOrCreateSyntheticCommit(nextTree);
+          } catch (err) {
+            if (isTimeoutError(err)) {
+              this.options.onBudgetExceeded?.();
+              expelledPrs.push(...train.slice(i));
+              break;
+            }
+            throw err;
+          }
+        }
 
         // Perform cumulative 3-way merge between current accumulated state and next PR
-        const evalMap = await coordinator.evaluateBatch([
-          {
-            id: `cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`,
-            base: useFallback ? baseSha : baseTreeOid,
-            branchA: currentBranch,
-            branchB: nextBranch,
-          },
-        ]);
+        const evalMap = await coordinator.evaluateBatch(
+          [
+            {
+              id: `cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`,
+              base: useFallback ? baseSha : baseTreeOid,
+              branchA: currentBranch,
+              branchB: nextBranch,
+            },
+          ],
+          this.options.deadlineMs
+        );
 
         const result = evalMap.get(`cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`);
         if (result && result.status === 'clean') {
@@ -144,10 +218,30 @@ export class MergeTrainGrouper {
           currentTree = result.treeOid;
           verifiedTrainPrs.push(nextPr);
           if (i + 1 < train.length) {
-            currentBranch = useFallback
-              ? await getOrCreateSyntheticCommit(currentTree)
-              : currentTree;
+            if (useFallback) {
+              if (this.isBudgetExceeded()) {
+                this.options.onBudgetExceeded?.();
+                expelledPrs.push(...train.slice(i + 1));
+                break;
+              }
+              try {
+                currentBranch = await getOrCreateSyntheticCommit(currentTree);
+              } catch (err) {
+                if (isTimeoutError(err)) {
+                  this.options.onBudgetExceeded?.();
+                  expelledPrs.push(...train.slice(i + 1));
+                  break;
+                }
+                throw err;
+              }
+            } else {
+              currentBranch = currentTree;
+            }
           }
+        } else if (result && result.status === 'timeout') {
+          this.options.onBudgetExceeded?.();
+          expelledPrs.push(...train.slice(i));
+          break;
         } else {
           // Cooperative conflict detected: expel nextPr from this train
           expelledPrs.push(nextPr);
@@ -171,13 +265,14 @@ export class MergeTrainGrouper {
         .slice(0, 8);
 
       const verifiedByRealCommitChain =
-        this.options.verifyWithRealCommitChain && prHeadShas
+        this.options.verifyWithRealCommitChain && prHeadShas && !this.isBudgetExceeded()
           ? (
               await this.verifyWithRealCommitChain(
                 baseSha,
                 verifiedTrainPrs,
                 prHeadShas,
-                this.options.timeoutMs
+                this.remainingTimeoutMs(),
+                this.options.deadlineMs
               )
             ).verified
           : false;
@@ -201,14 +296,18 @@ export class MergeTrainGrouper {
         .digest('hex')
         .slice(0, 8);
 
+      if (this.options.verifyWithRealCommitChain && prHeadShas && this.isBudgetExceeded()) {
+        this.options.onBudgetExceeded?.();
+      }
       const verifiedByRealCommitChain =
-        this.options.verifyWithRealCommitChain && prHeadShas
+        this.options.verifyWithRealCommitChain && prHeadShas && !this.isBudgetExceeded()
           ? (
               await this.verifyWithRealCommitChain(
                 baseSha,
                 [expelled],
                 prHeadShas,
-                this.options.timeoutMs
+                this.remainingTimeoutMs(),
+                this.options.deadlineMs
               )
             ).verified
           : false;
@@ -235,16 +334,26 @@ export class MergeTrainGrouper {
     baseSha: string,
     orderedPrNumbers: number[],
     prHeadShas: Map<number, string>,
-    timeoutMs?: number
+    timeoutMs?: number,
+    deadlineMs?: number
   ): Promise<RealCommitChainVerificationResult> {
     if (orderedPrNumbers.length === 0) {
       return { verified: false };
     }
 
+    const effectiveTimeout = timeoutMs ?? this.options.timeoutMs;
+    const effectiveDeadline =
+      deadlineMs ??
+      this.options.deadlineMs ??
+      (timeoutMs !== undefined && timeoutMs > 0 ? this.now() + timeoutMs : undefined);
+
     const coordinator = new BatchMergeCoordinator({
       cwd: this.sandbox.repoDir,
       sandbox: this.sandbox,
-      timeoutMs: timeoutMs ?? this.options.timeoutMs,
+      timeoutMs: effectiveTimeout,
+      concurrency: this.options.concurrency,
+      deadlineMs: effectiveDeadline,
+      now: this.options.now,
     });
 
     let currentCommit = baseSha;
@@ -257,27 +366,64 @@ export class MergeTrainGrouper {
         return { verified: false, failedAtPr: prNum };
       }
 
+      if (this.isBudgetExceeded(effectiveDeadline)) {
+        this.options.onBudgetExceeded?.();
+        return {
+          verified: false,
+          failedAtPr: prNum,
+          evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
+        };
+      }
+
       const taskId = `real-chain-${i}-${prNum}`;
-      const evalMap = await coordinator.evaluateBatch([
-        {
-          id: taskId,
-          branchA: currentCommit,
-          branchB: prHeadSha,
-        },
-      ]);
+      const evalMap = await coordinator.evaluateBatch(
+        [
+          {
+            id: taskId,
+            branchA: currentCommit,
+            branchB: prHeadSha,
+          },
+        ],
+        effectiveDeadline
+      );
 
       const evaluation = evalMap.get(taskId);
       if (!evaluation || evaluation.status !== 'clean') {
+        if (evaluation?.status === 'timeout') {
+          this.options.onBudgetExceeded?.();
+        }
         return { verified: false, failedAtPr: prNum, evaluation };
       }
 
       lastTreeOid = evaluation.treeOid;
       if (i + 1 < orderedPrNumbers.length) {
-        currentCommit = await this.runner.commitTree(
-          evaluation.treeOid,
-          [currentCommit, prHeadSha],
-          `triage-train-merge #${prNum}`
-        );
+        const remaining = this.remainingTimeoutMs(effectiveTimeout, effectiveDeadline);
+        if (effectiveDeadline !== undefined && (remaining ?? 0) <= 0) {
+          this.options.onBudgetExceeded?.();
+          return {
+            verified: false,
+            failedAtPr: prNum,
+            evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
+          };
+        }
+        try {
+          currentCommit = await this.runner.commitTree(
+            evaluation.treeOid,
+            [currentCommit, prHeadSha],
+            `triage-train-merge #${prNum}`,
+            remaining
+          );
+        } catch (err) {
+          if (isTimeoutError(err)) {
+            this.options.onBudgetExceeded?.();
+            return {
+              verified: false,
+              failedAtPr: prNum,
+              evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
+            };
+          }
+          throw err;
+        }
       }
     }
 

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import * as os from 'node:os';
 import { GitSandbox } from './git-sandbox.js';
 import { MergeEvaluation } from '../types.js';
 import { parseMergeTreeBlock } from './binary-parser.js';
@@ -15,6 +16,17 @@ export interface BatchMergeOptions {
   sandbox?: GitSandbox;
   oidLabels?: Map<string, string>;
   timeoutMs?: number;
+  concurrency?: number;
+  deadlineMs?: number;
+  now?: () => number;
+}
+
+export function getDefaultConcurrency(): number {
+  const detected =
+    typeof os.availableParallelism === 'function'
+      ? os.availableParallelism()
+      : os.cpus().length;
+  return Math.max(1, Math.min(detected || 1, 4));
 }
 
 const SAFE_GIT_REF_REGEX = /^[^\s\0~^:?*[\]\\]+$/;
@@ -30,47 +42,146 @@ export class BatchMergeCoordinator {
   private readonly sandbox?: GitSandbox;
   private readonly oidLabels?: Map<string, string>;
   private readonly timeoutMs: number;
+  private readonly concurrency: number;
+  private readonly deadlineMs?: number;
+  private readonly now: () => number;
 
   constructor(options: BatchMergeOptions) {
     this.cwd = options.cwd;
     this.sandbox = options.sandbox;
     this.oidLabels = options.oidLabels;
     this.timeoutMs = options.timeoutMs ?? 30000;
+    this.concurrency =
+      options.concurrency !== undefined
+        ? Math.max(1, Math.floor(Number.isFinite(options.concurrency) ? options.concurrency : 1))
+        : getDefaultConcurrency();
+    this.deadlineMs = options.deadlineMs;
+    this.now = options.now ?? Date.now;
   }
 
   /**
-   * Evaluates a batch of merge tasks sequentially or across workers,
-   * with automatic crash recovery (re-spawning on exit 128 / fatal).
+   * Evaluates a batch of merge tasks across a pool of up to `concurrency`
+   * git merge-tree worker processes, with per-worker crash recovery
+   * (re-spawning on exit 128 / fatal) and optional deadline enforcement.
    */
-  public async evaluateBatch(tasks: MergeTask[]): Promise<Map<string, MergeEvaluation>> {
+  public async evaluateBatch(
+    tasks: MergeTask[],
+    deadlineMs?: number
+  ): Promise<Map<string, MergeEvaluation>> {
     const results = new Map<string, MergeEvaluation>();
     if (tasks.length === 0) return results;
 
+    // Validate all inputs against injection before spawning any workers
+    for (const task of tasks) {
+      if (task.base !== undefined) assertValidGitRef(task.base, 'base');
+      assertValidGitRef(task.branchA, 'branchA');
+      assertValidGitRef(task.branchB, 'branchB');
+    }
+
+    const effectiveDeadlineMs = deadlineMs ?? this.deadlineMs;
+
+    // Fast path: deadline already exceeded before spawning any processes
+    if (effectiveDeadlineMs !== undefined && this.now() >= effectiveDeadlineMs) {
+      for (const task of tasks) {
+        results.set(task.id, { status: 'timeout', timeoutMs: this.timeoutMs });
+      }
+      return results;
+    }
+
+    const workerCount = Math.min(this.concurrency, tasks.length);
+    const chunks: MergeTask[][] = Array.from({ length: workerCount }, () => []);
+    for (let i = 0; i < tasks.length; i++) {
+      chunks[i % workerCount].push(tasks[i]);
+    }
+
+    const abortController = new AbortController();
+    let chunkMaps: Map<string, MergeEvaluation>[];
+    try {
+      chunkMaps = await Promise.all(
+        chunks.map((chunk) =>
+          this.evaluateChunk(chunk, effectiveDeadlineMs, abortController.signal)
+        )
+      );
+    } catch (err) {
+      abortController.abort();
+      throw err;
+    }
+
+    // Merge worker outputs back in original task order for determinism
+    const mergedById = new Map<string, MergeEvaluation>();
+    for (const chunkMap of chunkMaps) {
+      for (const [id, evaluation] of chunkMap.entries()) {
+        mergedById.set(id, evaluation);
+      }
+    }
+    for (const task of tasks) {
+      const evaluation = mergedById.get(task.id);
+      if (evaluation) {
+        results.set(task.id, evaluation);
+      }
+    }
+
+    return results;
+  }
+
+  private computeEffectiveTimeoutMs(deadlineMs?: number): number | null {
+    if (deadlineMs !== undefined) {
+      const remaining = deadlineMs - this.now();
+      if (remaining <= 0) {
+        return null;
+      }
+      return this.timeoutMs > 0 ? Math.min(this.timeoutMs, remaining) : remaining;
+    }
+    return this.timeoutMs;
+  }
+
+  private async evaluateChunk(
+    chunkTasks: MergeTask[],
+    deadlineMs: number | undefined,
+    signal: AbortSignal
+  ): Promise<Map<string, MergeEvaluation>> {
+    const chunkResults = new Map<string, MergeEvaluation>();
     let currentIndex = 0;
 
-    while (currentIndex < tasks.length) {
-      const remainingTasks = tasks.slice(currentIndex);
+    while (currentIndex < chunkTasks.length) {
+      if (signal.aborted) break;
+
+      const effectiveTimeoutMs = this.computeEffectiveTimeoutMs(deadlineMs);
+      if (effectiveTimeoutMs === null) {
+        for (let i = currentIndex; i < chunkTasks.length; i++) {
+          chunkResults.set(chunkTasks[i].id, {
+            status: 'timeout',
+            timeoutMs: this.timeoutMs,
+          });
+        }
+        break;
+      }
+
+      const remainingTasks = chunkTasks.slice(currentIndex);
       const { evaluatedCount, errorOnCurrent, stderr } = await this.runWorkerChunk(
         remainingTasks,
+        effectiveTimeoutMs,
+        signal,
         (taskIndexInChunk, evaluation) => {
           const globalTask = remainingTasks[taskIndexInChunk];
-          results.set(globalTask.id, evaluation);
+          chunkResults.set(globalTask.id, evaluation);
         }
       );
 
       currentIndex += evaluatedCount;
 
-      if (errorOnCurrent && currentIndex < tasks.length) {
+      if (errorOnCurrent && currentIndex < chunkTasks.length) {
         // The task at currentIndex caused a crash
-        const failedTask = tasks[currentIndex];
+        const failedTask = chunkTasks[currentIndex];
         let reason: 'unrelated_histories' | 'missing_objects' | 'git_fatal' = 'git_fatal';
-        if (stderr.toLowerCase().includes('unrelated histories')) {
+        const lowerStderr = stderr.toLowerCase();
+        if (lowerStderr.includes('unrelated histories')) {
           reason = 'unrelated_histories';
-        } else if (stderr.toLowerCase().includes('missing') || stderr.toLowerCase().includes('not found')) {
+        } else if (lowerStderr.includes('missing') || lowerStderr.includes('not found')) {
           reason = 'missing_objects';
         }
 
-        results.set(failedTask.id, {
+        chunkResults.set(failedTask.id, {
           status: 'error',
           reason,
           stderr: stderr.trim(),
@@ -81,21 +192,16 @@ export class BatchMergeCoordinator {
       }
     }
 
-    return results;
+    return chunkResults;
   }
 
   private runWorkerChunk(
     chunkTasks: MergeTask[],
+    timeoutMs: number,
+    signal: AbortSignal,
     onEvaluation: (indexInChunk: number, evalResult: MergeEvaluation) => void
   ): Promise<{ evaluatedCount: number; errorOnCurrent: boolean; stderr: string }> {
     return new Promise((resolve, reject) => {
-      // Validate inputs against injection
-      for (const task of chunkTasks) {
-        if (task.base !== undefined) assertValidGitRef(task.base, 'base');
-        assertValidGitRef(task.branchA, 'branchA');
-        assertValidGitRef(task.branchB, 'branchB');
-      }
-
       const env = this.sandbox ? this.sandbox.getEnv() : process.env;
       const defaultArgs = this.sandbox ? this.sandbox.getDefaultArgs() : [];
       const args = [...defaultArgs, 'merge-tree', '--write-tree', '--stdin', '-z'];
@@ -111,18 +217,48 @@ export class BatchMergeCoordinator {
       let evaluatedCount = 0;
       let closed = false;
       let parseError: Error | null = null;
-
       let timer: NodeJS.Timeout | undefined;
-      if (this.timeoutMs > 0) {
+
+      const onAbort = () => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        child.stdout.removeAllListeners('data');
+        child.stderr.removeAllListeners('data');
+        child.kill('SIGKILL');
+        resolve({
+          evaluatedCount,
+          errorOnCurrent: false,
+          stderr: 'Aborted',
+        });
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal.removeEventListener('abort', onAbort);
+      };
+
+      if (signal.aborted) {
+        child.kill('SIGKILL');
+        resolve({ evaluatedCount: 0, errorOnCurrent: false, stderr: 'Aborted' });
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (timeoutMs > 0) {
         timer = setTimeout(() => {
           if (!closed) {
             closed = true;
+            cleanup();
             child.stdout.removeAllListeners('data');
             child.stderr.removeAllListeners('data');
             child.kill('SIGKILL');
             // Mark remaining in chunk as timeout
             for (let i = evaluatedCount; i < chunkTasks.length; i++) {
-              onEvaluation(i, { status: 'timeout', timeoutMs: this.timeoutMs });
+              onEvaluation(i, { status: 'timeout', timeoutMs });
             }
             resolve({
               evaluatedCount: chunkTasks.length,
@@ -130,12 +266,16 @@ export class BatchMergeCoordinator {
               stderr: 'Operation timed out',
             });
           }
-        }, this.timeoutMs);
+        }, timeoutMs);
       }
 
       // Handle EPIPE if git exits before stdin finishes writing
       child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        if (closed) return;
         if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
+          closed = true;
+          cleanup();
+          child.kill('SIGKILL');
           reject(err);
         }
       });
@@ -152,7 +292,7 @@ export class BatchMergeCoordinator {
       child.stdin.end(payload);
 
       child.stdout.on('data', (chunk: Buffer) => {
-        if (parseError) return;
+        if (parseError || closed) return;
         stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
 
         // Try to parse as many blocks as possible
@@ -185,14 +325,16 @@ export class BatchMergeCoordinator {
       });
 
       child.on('error', (err) => {
-        if (timer) clearTimeout(timer);
+        if (closed) return;
+        closed = true;
+        cleanup();
         reject(err);
       });
 
       child.on('close', (code) => {
         if (closed) return;
         closed = true;
-        if (timer) clearTimeout(timer);
+        cleanup();
 
         if (parseError) {
           return reject(parseError);
