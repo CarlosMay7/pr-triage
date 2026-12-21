@@ -1,0 +1,53 @@
+{
+  "data": {
+    "repository": {
+      "pullRequests": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": "cursor-page-2"
+        },
+        "nodes": [
+          {
+            "number": 12,
+            "title": "chore: update release notes",
+            "author": { "login": "bob" },
+            "headRepository": null,
+            "headRepositoryOwner": { "login": "bob" },
+            "headRefName": "release-notes",
+            "headRefOid": "3333333333333333333333333333333333333333",
+            "baseRefName": "develop",
+            "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "isDraft": false,
+            "updatedAt": "2026-12-01T08:00:00Z",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "oid": "3333333333333333333333333333333333333333",
+                    "statusCheckRollup": { "state": "PENDING" }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "title": "docs: fix typo",
+            "author": null,
+            "headRepository": null,
+            "headRepositoryOwner": null,
+            "headRefName": "fix-typo",
+            "headRefOid": "4444444444444444444444444444444444444444",
+            "baseRefName": "release/v1",
+            "baseRefOid": "cccccccccccccccccccccccccccccccccccccccc",
+            "isDraft": false,
+            "updatedAt": "2026-12-01T07:00:00Z",
+            "commits": {
+              "nodes": []
+            }
+          }
+        ]
+      }
+    }
+  }
+}

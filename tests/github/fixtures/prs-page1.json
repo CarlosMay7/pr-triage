@@ -1,0 +1,60 @@
+{
+  "data": {
+    "repository": {
+      "pullRequests": {
+        "pageInfo": {
+          "hasNextPage": true,
+          "endCursor": "cursor-page-1"
+        },
+        "nodes": [
+          {
+            "number": 10,
+            "title": "feat: add parser fast-path",
+            "author": { "login": "alice" },
+            "headRepository": { "nameWithOwner": "org/repo" },
+            "headRepositoryOwner": { "login": "org" },
+            "headRefName": "feat/parser-fast-path",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "baseRefName": "main",
+            "baseRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "isDraft": false,
+            "updatedAt": "2026-12-01T10:00:00Z",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "oid": "1111111111111111111111111111111111111111",
+                    "statusCheckRollup": { "state": "SUCCESS" }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 11,
+            "title": "fix: handle deleted contributor",
+            "author": null,
+            "headRepository": { "nameWithOwner": "contributor/repo" },
+            "headRepositoryOwner": { "login": "contributor" },
+            "headRefName": "patch-1",
+            "headRefOid": "2222222222222222222222222222222222222222",
+            "baseRefName": "main",
+            "baseRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "isDraft": true,
+            "updatedAt": "2026-12-01T09:00:00Z",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "oid": "2222222222222222222222222222222222222222",
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
