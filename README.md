@@ -101,6 +101,8 @@ npx @carlosmay7/pr-triage analyze \
   --ignore-hot-files "pnpm-lock.yaml,package-lock.json" \
   --stale-threshold 15 \
   --time-budget 60000
+# Pre-check a PR against active GitHub Merge Queue entries (exit 0 if clean, 1 if blocked)
+npx @carlosmay7/pr-triage check-queue --pr 42 --base main --format markdown
 ```
 
 Token resolution order: `--token` → `GITHUB_TOKEN` → `GH_TOKEN` → `gh auth token`.
@@ -165,6 +167,11 @@ CI runs the full suite across an **8-job matrix** (Node 22 & 24 × Git 2.40.4, G
 | `tests/github/*.test.ts` | Paginated GraphQL ingestion, explicit refspecs, force-push detection, shallow/CI mode |
 | `tests/cli/*.test.ts` | End-to-end offline `runTriage` + CLI argument parsing & credential redaction |
 | `tests/action/action.test.ts` | Composite action input parsing, `<= 1 MiB` summary, `<= 65,536` char sticky comment, secret redaction |
+| `tests/merge-queue.test.ts` | Merge Queue pre-check (`check-queue`), pairwise & cooperative non-transitive queue-tail conflicts, fallback mode |
+
+### Future Work
+
+- **Automated Merge Queue Feeder:** Optionally auto-enqueue the largest conflict-free `MergeTrainCandidate` via GitHub's `enqueuePullRequest` GraphQL mutation once required reviews and CI checks pass.
 
 ### Development
 

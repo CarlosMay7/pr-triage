@@ -6,6 +6,12 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ConsoleFormatter } from '../formatters/console.js';
 import { MarkdownFormatter } from '../formatters/markdown.js';
+import {
+  checkAgainstMergeQueue,
+  formatMergeQueueConsole,
+  formatMergeQueueMarkdown,
+  type MergeQueueCheckReport,
+} from '../merge-queue.js';
 import { runTriage } from '../triage.js';
 import type { TriageReport } from '../types.js';
 
@@ -25,10 +31,23 @@ export interface AnalyzeCliOptions {
   ciMode: boolean;
 }
 
+export interface CheckQueueCliOptions {
+  prNumber: number;
+  repo?: string;
+  token?: string;
+  baseRef?: string;
+  format: OutputFormat;
+  output?: string;
+  cwd: string;
+  timeBudgetMs?: number;
+  ciMode: boolean;
+}
+
 export type ParsedCliCommand =
   | { kind: 'help' }
   | { kind: 'version' }
-  | { kind: 'analyze'; options: AnalyzeCliOptions };
+  | { kind: 'analyze'; options: AnalyzeCliOptions }
+  | { kind: 'check-queue'; options: CheckQueueCliOptions };
 
 export interface RepoSlug {
   owner: string;
@@ -47,22 +66,24 @@ function readPackageVersion(): string {
 
 export function formatHelp(): string {
   return [
-    'Usage: pr-triage analyze [options]',
+    'Usage: pr-triage <command> [options]',
     '',
     'Commands:',
     '  analyze                    Analyze open pull requests for conflicts and merge trains',
+    '  check-queue                Pre-check a PR against active GitHub Merge Queue entries',
     '',
     'Options:',
+    '  --pr <number>              Pull request number to check (required for check-queue)',
     '  --repo <owner/name>        Repository slug (auto-detected from origin remote if omitted)',
     '  --token <token>            GitHub token (fallback: GITHUB_TOKEN, GH_TOKEN, or `gh auth token`)',
-    '  --base <branch>            Filter by base branch (repeatable or comma-separated)',
+    '  --base <branch>            Target base branch (repeatable or comma-separated for analyze)',
     '  --format <fmt>             Output format: console | markdown | json (default: console)',
     '  --output <file>            Write output to file instead of stdout',
     '  --cwd <dir>                Target repository directory (default: current directory)',
-    '  --stale-threshold <n>      Commits behind base/CI before marking PR stale',
-    '  --max-files <n>            Max changed files per PR before skipping pairwise checks',
+    '  --stale-threshold <n>      Commits behind base/CI before marking PR stale (analyze)',
+    '  --max-files <n>            Max changed files per PR before skipping pairwise checks (analyze)',
     '  --time-budget <ms>         Overall time budget in milliseconds',
-    '  --ignore-hot-files <glob>  Hot file glob to ignore during pruning (repeatable or comma-separated)',
+    '  --ignore-hot-files <glob>  Hot file glob to ignore during pruning (analyze)',
     '  --ci                       CI mode (unshallows shallow clones with --filter=blob:none)',
     '  -h, --help                 Show this help message',
     '  -v, --version              Show version number',
@@ -235,6 +256,7 @@ export function parseCliArgs(argv: string[]): ParsedCliCommand {
     allowPositionals: true,
     strict: true,
     options: {
+      pr: { type: 'string' },
       repo: { type: 'string' },
       token: { type: 'string' },
       base: { type: 'string', multiple: true },
@@ -260,12 +282,16 @@ export function parseCliArgs(argv: string[]): ParsedCliCommand {
   }
 
   if (positionals.length === 0) {
-    throw new Error('Missing command. Expected "pr-triage analyze". Run with --help for usage.');
+    throw new Error(
+      'Missing command. Expected "pr-triage analyze" or "pr-triage check-queue". Run with --help for usage.'
+    );
   }
 
   const [command, ...rest] = positionals;
-  if (command !== 'analyze') {
-    throw new Error(`Unknown command "${command}". Expected "analyze". Run with --help for usage.`);
+  if (command !== 'analyze' && command !== 'check-queue') {
+    throw new Error(
+      `Unknown command "${command}". Expected "analyze" or "check-queue". Run with --help for usage.`
+    );
   }
   if (rest.length > 0) {
     throw new Error(`Unexpected positional argument(s): ${rest.join(', ')}`);
@@ -280,6 +306,36 @@ export function parseCliArgs(argv: string[]): ParsedCliCommand {
 
   if (values.repo !== undefined) {
     parseOwnerRepo(values.repo);
+  }
+
+  if (command === 'check-queue') {
+    const prNumber = parseIntegerFlag('--pr', values.pr, 1);
+    if (prNumber === undefined) {
+      throw new Error('Missing required flag --pr <number> for "check-queue".');
+    }
+    const baseRefs = splitCommaValues(values.base);
+    if (baseRefs.length > 1) {
+      throw new Error('Only a single --base <branch> may be specified for "check-queue".');
+    }
+
+    return {
+      kind: 'check-queue',
+      options: {
+        prNumber,
+        repo: values.repo?.trim(),
+        token: values.token,
+        baseRef: baseRefs[0],
+        format: rawFormat,
+        output: values.output,
+        cwd: path.resolve(values.cwd ?? process.cwd()),
+        timeBudgetMs: parseIntegerFlag('--time-budget', values['time-budget'], 1),
+        ciMode: Boolean(values.ci),
+      },
+    };
+  }
+
+  if (values.pr !== undefined) {
+    throw new Error('Flag --pr is only supported with the "check-queue" command.');
   }
 
   return {
@@ -311,6 +367,20 @@ export function formatReport(report: TriageReport, format: OutputFormat): string
   }
 }
 
+export function formatMergeQueueReport(
+  report: MergeQueueCheckReport,
+  format: OutputFormat
+): string {
+  switch (format) {
+    case 'json':
+      return JSON.stringify(report, null, 2);
+    case 'markdown':
+      return formatMergeQueueMarkdown(report);
+    case 'console':
+      return formatMergeQueueConsole(report);
+  }
+}
+
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   const parsed = parseCliArgs(argv);
 
@@ -321,6 +391,39 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
 
   if (parsed.kind === 'version') {
     process.stdout.write(`${readPackageVersion()}\n`);
+    return;
+  }
+
+  if (parsed.kind === 'check-queue') {
+    const { options } = parsed;
+    const { owner, repo } = options.repo
+      ? parseOwnerRepo(options.repo)
+      : detectRepoFromGit(options.cwd);
+    const token = resolveToken(options.token);
+
+    const report = await checkAgainstMergeQueue({
+      owner,
+      repo,
+      token,
+      prNumber: options.prNumber,
+      baseRef: options.baseRef,
+      repoDir: options.cwd,
+      timeBudgetMs: options.timeBudgetMs,
+      ciMode: options.ciMode,
+    });
+
+    const rendered = formatMergeQueueReport(report, options.format);
+    if (options.output) {
+      const outPath = path.resolve(options.output);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${rendered}\n`, 'utf8');
+    } else {
+      process.stdout.write(`${rendered}\n`);
+    }
+
+    if (!report.canEnqueue) {
+      process.exitCode = 1;
+    }
     return;
   }
 

@@ -7,6 +7,17 @@ export {
 } from './graphql-client.js';
 
 export {
+  FETCH_MERGE_QUEUE_ENTRIES_QUERY,
+  FETCH_PULL_REQUEST_BY_NUMBER_QUERY,
+  fetchMergeQueueEntries,
+  fetchPullRequestByNumber,
+  type FetchMergeQueueEntriesOptions,
+  type FetchPullRequestByNumberOptions,
+  type MergeQueueEntry,
+  type MergeQueueSnapshot,
+} from './merge-queue.js';
+
+export {
   TRIAGE_PR_REF_PREFIX,
   TRIAGE_REF_ROOT,
   buildPrRefspecs,
