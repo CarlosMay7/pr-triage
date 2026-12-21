@@ -113,7 +113,8 @@ export function normalizeDiffPath(filePath: string): string {
 }
 
 function stripExpectedPrefix(pathToken: string, prefix: 'a/' | 'b/'): string {
-  const normalized = pathToken.replace(/\\/g, '/');
+  const untabbed = pathToken.replace(/\t.*$/, '');
+  const normalized = untabbed.replace(/\\/g, '/');
   return normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalizeRepoPath(normalized);
 }
 

@@ -205,23 +205,26 @@ describe('extractBoundedDiff', () => {
     fixture.commitFile('a/foo.ts', 'export const a = 1;\n', 'add a/foo');
     fixture.commitFile('b/foo.ts', 'export const b = 2;\n', 'add b/foo');
     fixture.commitFile('src/[id].ts', 'export const id = 3;\n', 'add bracket path');
+    fixture.commitFile('docs/my guide.ts', 'export const guide = 4;\n', 'add spaced path');
     const prTree = fixture.getTreeOid('HEAD');
 
     const diff = await extractBoundedDiff(runner, baseTree, prTree);
-    expect(diff.includedFiles).toEqual(['a/foo.ts', 'b/foo.ts', 'src/[id].ts']);
+    expect(diff.includedFiles).toEqual(['a/foo.ts', 'b/foo.ts', 'docs/my guide.ts', 'src/[id].ts']);
     expect(diff.hunksByFile['a/foo.ts']?.[0].newRange).toEqual({ start: 1, end: 1 });
     expect(diff.hunksByFile['b/foo.ts']?.[0].newRange).toEqual({ start: 1, end: 1 });
+    expect(diff.hunksByFile['docs/my guide.ts']?.[0].newRange).toEqual({ start: 1, end: 1 });
     expect(diff.hunksByFile['src/[id].ts']?.[0].newRange).toEqual({ start: 1, end: 1 });
 
     const verified = verifyFindings(
       [
         { file: 'a/foo.ts', severity: 'info', line: 1, title: 'a', detail: 'ok' },
         { file: 'b/foo.ts', severity: 'info', line: 1, title: 'b', detail: 'ok' },
+        { file: 'docs/my guide.ts', severity: 'info', line: 1, title: 'space', detail: 'ok' },
         { file: 'foo.ts', severity: 'warning', line: 1, title: 'wrong', detail: 'not in diff' },
       ],
       diff
     );
-    expect(verified.map((f) => f.verified)).toEqual([true, true, false]);
+    expect(verified.map((f) => f.verified)).toEqual([true, true, true, false]);
   });
 });
 
