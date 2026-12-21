@@ -15,7 +15,7 @@ describe('GitRunner and GitSandbox Isolation (Test 7 from RFC v3.0)', () => {
     fixture.dispose();
   });
 
-  it('detects Git version >= 2.40 and native trees support', async () => {
+  it('detects Git version >= 2.40 and matches execution mode to version', async () => {
     const runner = new GitRunner(fixture.dir);
     const version = await runner.getVersion();
 
@@ -23,7 +23,11 @@ describe('GitRunner and GitSandbox Isolation (Test 7 from RFC v3.0)', () => {
     if (version.major === 2) {
       expect(version.minor).toBeGreaterThanOrEqual(40);
     }
-    expect(version.mode).toBe('native-trees-2.45+');
+    const expectedMode =
+      version.major > 2 || (version.major === 2 && version.minor >= 45)
+        ? 'native-trees-2.45+'
+        : 'commit-tree-fallback-2.40+';
+    expect(version.mode).toBe(expectedMode);
   });
 
   it('verifies zero pollution of .git/objects and byte-for-byte preservation of .git/config', async () => {
@@ -79,5 +83,30 @@ describe('GitRunner and GitSandbox Isolation (Test 7 from RFC v3.0)', () => {
     // 6. Dispose sandbox and verify scratch directory is cleaned up
     sandbox.dispose();
     expect(fs.existsSync(sandbox.scratchObjDir)).toBe(false);
+  });
+
+  it('keeps synthetic commit-tree objects isolated inside the sandbox', async () => {
+    fixture.commitFile('base.txt', 'base\n', 'initial commit');
+    const baseSha = fixture.getRevParse('main');
+    const baseTree = fixture.getTreeOid('main');
+
+    const initialConfig = fixture.readConfigFile();
+    const initialObjectCount = fixture.countLooseObjects();
+
+    const sandbox = new GitSandbox({ repoDir: fixture.dir });
+    const runner = new GitRunner(fixture.dir, sandbox);
+
+    try {
+      const syntheticSha = await runner.commitTree(baseTree, [baseSha], 'triage-proj');
+      expect(syntheticSha).toMatch(/^[0-9a-f]{40,64}$/);
+      expect(fixture.readConfigFile()).toBe(initialConfig);
+      expect(fixture.countLooseObjects()).toBe(initialObjectCount);
+      expect(fs.readdirSync(sandbox.scratchObjDir).length).toBeGreaterThan(0);
+
+      await expect(runner.commitTree('--bad', [baseSha])).rejects.toThrow(/Invalid tree OID/);
+      await expect(runner.commitTree(baseTree, ['not-a-sha'])).rejects.toThrow(/Invalid parent OID/);
+    } finally {
+      sandbox.dispose();
+    }
   });
 });

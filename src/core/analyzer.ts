@@ -5,7 +5,7 @@ import {
   PRPathProfile,
   PullRequestRef,
 } from '../types.js';
-import { GitRunner } from './git-runner.js';
+import { GitExecutionMode, GitRunner } from './git-runner.js';
 import { GitSandbox } from './git-sandbox.js';
 import { assertValidGitRef, BatchMergeCoordinator, MergeTask } from './batch-merge.js';
 import { PathPruner, PrunerOptions } from './pruner.js';
@@ -16,13 +16,23 @@ export interface AnalyzerOptions extends PrunerOptions {
   upstreamRepo: string;
   staleThreshold?: number;
   timeBudgetMs?: number;
+  executionMode?: GitExecutionMode;
+  verifyWithRealCommitChain?: boolean;
 }
 
 export class TriageAnalyzer {
   private readonly runner: GitRunner;
   private readonly sandbox: GitSandbox;
   private readonly pruner: PathPruner;
-  private readonly options: Required<AnalyzerOptions>;
+  private readonly options: {
+    upstreamRepo: string;
+    staleThreshold: number;
+    maxFilesPerPR: number;
+    ignoreHotFiles: string[];
+    timeBudgetMs: number;
+    executionMode?: GitExecutionMode;
+    verifyWithRealCommitChain: boolean;
+  };
 
   constructor(runner: GitRunner, sandbox: GitSandbox, options: AnalyzerOptions) {
     this.runner = runner;
@@ -34,6 +44,8 @@ export class TriageAnalyzer {
       maxFilesPerPR: options.maxFilesPerPR ?? 500,
       ignoreHotFiles: options.ignoreHotFiles ?? [],
       timeBudgetMs: options.timeBudgetMs ?? 60000,
+      executionMode: options.executionMode,
+      verifyWithRealCommitChain: options.verifyWithRealCommitChain ?? false,
     };
   }
 
@@ -62,9 +74,19 @@ export class TriageAnalyzer {
     }
     const baseTreeOid = treeRev.stdout.trim();
 
-    // Validate all PR head SHAs before invoking git commands
+    // Determine execution mode (native trees on Git >= 2.45, commit-tree fallback on 2.40-2.44)
+    const executionMode: GitExecutionMode =
+      this.options.executionMode ?? (await this.runner.getVersion()).mode;
+
+    // Validate all PR head SHAs and optional CI metadata SHAs before invoking git commands
     for (const pr of prs) {
       assertValidGitRef(pr.headSha, `pr#${pr.number}.headSha`);
+      if (pr.lastCiCommitSha) {
+        assertValidGitRef(pr.lastCiCommitSha, `pr#${pr.number}.lastCiCommitSha`);
+      }
+      if (pr.lastCiBaseSha) {
+        assertValidGitRef(pr.lastCiBaseSha, `pr#${pr.number}.lastCiBaseSha`);
+      }
     }
 
     // Map OIDs to human labels: Map<treeOid/sha, "#prNumber (branch)">
@@ -127,6 +149,25 @@ export class TriageAnalyzer {
         }
       }
 
+      // Stale CI detection (RFC §1.3 & §6):
+      // Prefer CI metadata when present; fall back to commit distance from base.
+      let isStale = commitsBehind > this.options.staleThreshold;
+      if (pr.lastCiCommitSha && pr.lastCiCommitSha !== pr.headSha) {
+        isStale = true;
+      } else if (pr.lastCiBaseSha) {
+        const ciRevList = await this.runner.exec([
+          'rev-list',
+          '--count',
+          `${pr.lastCiBaseSha}..${baseSha}`,
+        ]);
+        if (ciRevList.exitCode === 0) {
+          const ciBehind = parseInt(ciRevList.stdout.trim(), 10);
+          if (!Number.isNaN(ciBehind)) {
+            isStale = ciBehind > this.options.staleThreshold;
+          }
+        }
+      }
+
       diagnosticsMap.set(pr.number, {
         prNumber: pr.number,
         title: pr.title,
@@ -142,8 +183,7 @@ export class TriageAnalyzer {
         identicalTreePRs: [],
         commitsBehindBase: commitsBehind,
         commitsAheadOfBase: commitsAhead,
-        // Commit-distance staleness relative to base branch tip
-        isStale: commitsBehind > this.options.staleThreshold,
+        isStale,
       });
     }
 
@@ -218,6 +258,25 @@ export class TriageAnalyzer {
       profiles.set(prNum, profile);
     }
 
+    const useFallback = executionMode === 'commit-tree-fallback-2.40+';
+    const syntheticCommitByTree = new Map<string, string>();
+    const getOrCreateSyntheticCommit = async (
+      treeOid: string,
+      prNumber?: number
+    ): Promise<string> => {
+      const existing = syntheticCommitByTree.get(treeOid);
+      if (existing) return existing;
+      const commitSha = await this.runner.commitTree(treeOid, [baseSha], 'triage-proj');
+      syntheticCommitByTree.set(treeOid, commitSha);
+      if (prNumber !== undefined) {
+        const label = oidLabels.get(treeOid);
+        if (label) {
+          oidLabels.set(commitSha, label);
+        }
+      }
+      return commitSha;
+    };
+
     const phase2Tasks: MergeTask[] = [];
     const taskPairMap = new Map<string, { prA: number; prB: number }>();
 
@@ -252,12 +311,23 @@ export class TriageAnalyzer {
         const treeA = cleanPRTrees.get(prA)!;
         const treeB = cleanPRTrees.get(prB)!;
 
-        phase2Tasks.push({
-          id: taskId,
-          base: baseTreeOid,
-          branchA: treeA,
-          branchB: treeB,
-        });
+        if (useFallback) {
+          const commitA = await getOrCreateSyntheticCommit(treeA, prA);
+          const commitB = await getOrCreateSyntheticCommit(treeB, prB);
+          phase2Tasks.push({
+            id: taskId,
+            base: baseSha,
+            branchA: commitA,
+            branchB: commitB,
+          });
+        } else {
+          phase2Tasks.push({
+            id: taskId,
+            base: baseTreeOid,
+            branchA: treeA,
+            branchB: treeB,
+          });
+        }
         taskPairMap.set(taskId, { prA, prB });
       }
     }
@@ -301,10 +371,16 @@ export class TriageAnalyzer {
     // -------------------------------------------------------------
     const grouper = new MergeTrainGrouper(this.runner, this.sandbox, {
       timeoutMs: this.options.timeBudgetMs,
+      executionMode,
+      verifyWithRealCommitChain: this.options.verifyWithRealCommitChain,
     });
     const prModifiedFiles = new Map<number, string[]>();
     for (const [prNum, prof] of profiles.entries()) {
       prModifiedFiles.set(prNum, prof.modifiedFiles);
+    }
+    const prHeadShas = new Map<number, string>();
+    for (const pr of prs) {
+      prHeadShas.set(pr.number, pr.headSha);
     }
 
     const mergeCandidateNumbers = cleanPrNumbers.filter((n) => {
@@ -318,6 +394,7 @@ export class TriageAnalyzer {
       baseTreeOid,
       prNumbers: mergeCandidateNumbers,
       prTrees: cleanPRTrees,
+      prHeadShas,
       prModifiedFiles,
       pairMatrix,
     });
