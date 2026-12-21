@@ -9,3 +9,4 @@ export * from './core/analyzer.js';
 export * from './formatters/markdown.js';
 export * from './formatters/console.js';
 export * from './github/index.js';
+export * from './triage.js';
