@@ -71,6 +71,7 @@ jobs:
 
           make -C "$BUILD_DIR" -j"$(nproc)" \
             prefix="$GIT_PREFIX" \
+            CFLAGS="-O2 -std=gnu11" \
             NO_GETTEXT=YesPlease \
             NO_TCLTK=YesPlease \
             NO_PERL=YesPlease \
@@ -78,6 +79,7 @@ jobs:
             all
           make -C "$BUILD_DIR" \
             prefix="$GIT_PREFIX" \
+            CFLAGS="-O2 -std=gnu11" \
             NO_GETTEXT=YesPlease \
             NO_TCLTK=YesPlease \
             NO_PERL=YesPlease \
