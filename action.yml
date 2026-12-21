@@ -1,0 +1,110 @@
+name: 'PR Triage'
+description: 'Diagnose cross-PR conflicts, no-op/duplicate/subsumed PRs, stale CI, and merge trains using isolated Git merge-ort analysis.'
+author: 'Carlos May'
+
+branding:
+  icon: 'git-merge'
+  color: 'blue'
+
+inputs:
+  token:
+    description: 'GitHub token with contents:read and pull-requests:read (add pull-requests:write only if post-comment is true).'
+    required: false
+    default: ${{ github.token }}
+  repository:
+    description: 'Target repository in owner/repo format.'
+    required: false
+    default: ${{ github.repository }}
+  base-branches:
+    description: 'Optional comma-separated list of base branch names to analyze.'
+    required: false
+    default: ''
+  stale-threshold:
+    description: 'Number of commits behind base (or last CI base) before marking a PR stale.'
+    required: false
+    default: '10'
+  max-files-per-pr:
+    description: 'Maximum changed files per PR before skipping pairwise cross-evaluation.'
+    required: false
+    default: '500'
+  time-budget-ms:
+    description: 'Overall time budget in milliseconds before returning a partial report.'
+    required: false
+    default: '60000'
+  ignore-hot-files:
+    description: 'Optional comma-separated glob patterns of hot files to ignore during pruning.'
+    required: false
+    default: ''
+  write-summary:
+    description: 'Write the Markdown triage report to GITHUB_STEP_SUMMARY (max 1 MiB UTF-8).'
+    required: false
+    default: 'true'
+  post-comment:
+    description: 'Create or update a sticky PR comment (<!-- pr-triage-report -->) with the Markdown report (max 65,536 chars).'
+    required: false
+    default: 'false'
+  comment-pr-number:
+    description: 'Pull request / issue number to post the sticky comment on (required when post-comment is true).'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Path to the checked-out Git repository.'
+    required: false
+    default: '.'
+
+outputs:
+  partial:
+    description: 'Whether the analysis stopped early due to the time budget (true or false).'
+    value: ${{ steps.triage.outputs.partial }}
+  total-prs:
+    description: 'Total number of open PRs analyzed across all base branches.'
+    value: ${{ steps.triage.outputs.total-prs }}
+  base-conflicts:
+    description: 'Number of PRs that conflict directly with their base branch.'
+    value: ${{ steps.triage.outputs.base-conflicts }}
+  cross-conflicts:
+    description: 'Number of PR pairs with cross-PR merge conflicts.'
+    value: ${{ steps.triage.outputs.cross-conflicts }}
+  merge-trains:
+    description: 'Total number of candidate merge trains computed.'
+    value: ${{ steps.triage.outputs.merge-trains }}
+  report-path:
+    description: 'Path to the generated JSON TriageReport file.'
+    value: ${{ steps.triage.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Ensure Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+
+    - name: Build pr-triage (when running from source without dist/)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ ! -f "$ACTION_PATH/dist/action/index.js" ]; then
+          cd "$ACTION_PATH"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+        fi
+
+    - id: triage
+      name: Run pr-triage
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_BASE_BRANCHES: ${{ inputs.base-branches }}
+        INPUT_STALE_THRESHOLD: ${{ inputs.stale-threshold }}
+        INPUT_MAX_FILES_PER_PR: ${{ inputs.max-files-per-pr }}
+        INPUT_TIME_BUDGET_MS: ${{ inputs.time-budget-ms }}
+        INPUT_IGNORE_HOT_FILES: ${{ inputs.ignore-hot-files }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+        INPUT_COMMENT_PR_NUMBER: ${{ inputs.comment-pr-number }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: node "$ACTION_PATH/dist/action/index.js"
