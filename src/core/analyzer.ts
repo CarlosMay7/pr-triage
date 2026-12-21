@@ -1,13 +1,13 @@
 import {
   BaseBranchReport,
-  MergeEvaluation,
   PairRecord,
   PRDiagnostics,
+  PRPathProfile,
   PullRequestRef,
 } from '../types.js';
 import { GitRunner } from './git-runner.js';
 import { GitSandbox } from './git-sandbox.js';
-import { BatchMergeCoordinator, MergeTask } from './batch-merge.js';
+import { assertValidGitRef, BatchMergeCoordinator, MergeTask } from './batch-merge.js';
 import { PathPruner, PrunerOptions } from './pruner.js';
 
 export interface AnalyzerOptions extends PrunerOptions {
@@ -43,10 +43,27 @@ export class TriageAnalyzer {
     baseRefName: string,
     prs: PullRequestRef[]
   ): Promise<BaseBranchReport> {
-    const { stdout: baseShaRaw } = await this.runner.exec(['rev-parse', baseRefName]);
-    const baseSha = baseShaRaw.trim();
-    const { stdout: baseTreeOidRaw } = await this.runner.exec(['rev-parse', `${baseSha}^{tree}`]);
-    const baseTreeOid = baseTreeOidRaw.trim();
+    assertValidGitRef(baseRefName, 'baseRefName');
+    const baseRev = await this.runner.exec(['rev-parse', '--verify', `${baseRefName}^{commit}`]);
+    if (baseRev.exitCode !== 0 || !baseRev.stdout.trim()) {
+      throw new Error(
+        `Failed to resolve base ref '${baseRefName}' (exit ${baseRev.exitCode}): ${baseRev.stderr.trim()}`
+      );
+    }
+    const baseSha = baseRev.stdout.trim();
+
+    const treeRev = await this.runner.exec(['rev-parse', '--verify', `${baseSha}^{tree}`]);
+    if (treeRev.exitCode !== 0 || !treeRev.stdout.trim()) {
+      throw new Error(
+        `Failed to resolve tree for base '${baseSha}' (exit ${treeRev.exitCode}): ${treeRev.stderr.trim()}`
+      );
+    }
+    const baseTreeOid = treeRev.stdout.trim();
+
+    // Validate all PR head SHAs before invoking git commands
+    for (const pr of prs) {
+      assertValidGitRef(pr.headSha, `pr#${pr.number}.headSha`);
+    }
 
     // Map OIDs to human labels: Map<treeOid/sha, "#prNumber (branch)">
     const oidLabels = new Map<string, string>();
@@ -64,9 +81,9 @@ export class TriageAnalyzer {
       timeoutMs: this.options.timeBudgetMs,
     });
 
+    // Omit `base` so git merge-tree computes the true merge-base(baseSha, pr.headSha).
     const phase1Tasks: MergeTask[] = prs.map((pr) => ({
       id: `p1-${pr.number}`,
-      base: baseSha,
       branchA: baseSha,
       branchB: pr.headSha,
     }));
@@ -89,26 +106,22 @@ export class TriageAnalyzer {
 
       if (evaluation.status === 'clean') {
         cleanPRTrees.set(pr.number, evaluation.treeOid);
-        oidLabels.set(evaluation.treeOid, `#${pr.number} (tree)`);
+        oidLabels.set(evaluation.treeOid, `#${pr.number} (${pr.headRefName})`);
         isNoOp = evaluation.treeOid === baseTreeOid;
+      }
 
-        // Compute ahead/behind commits
-        try {
-          const { stdout: aheadRaw } = await this.runner.exec([
-            'rev-list',
-            '--count',
-            `${baseSha}..${pr.headSha}`,
-          ]);
-          commitsAhead = parseInt(aheadRaw.trim(), 10) || 0;
-
-          const { stdout: behindRaw } = await this.runner.exec([
-            'rev-list',
-            '--count',
-            `${pr.headSha}..${baseSha}`,
-          ]);
-          commitsBehind = parseInt(behindRaw.trim(), 10) || 0;
-        } catch {
-          // Ignore rev-list failures on synthetic commits
+      // Compute behind/ahead counts for all PRs (including conflicting ones)
+      const revList = await this.runner.exec([
+        'rev-list',
+        '--left-right',
+        '--count',
+        `${baseSha}...${pr.headSha}`,
+      ]);
+      if (revList.exitCode === 0) {
+        const parts = revList.stdout.trim().split(/\s+/);
+        if (parts.length === 2) {
+          commitsBehind = parseInt(parts[0], 10) || 0;
+          commitsAhead = parseInt(parts[1], 10) || 0;
         }
       }
 
@@ -127,12 +140,14 @@ export class TriageAnalyzer {
         identicalTreePRs: [],
         commitsBehindBase: commitsBehind,
         commitsAheadOfBase: commitsAhead,
+        // Commit-distance staleness relative to base branch tip
         isStale: commitsBehind > this.options.staleThreshold,
       });
     }
 
     // -------------------------------------------------------------
-    // Relaciones entre PRs: Stacked, Identical, Ancestry Includes
+    // Relaciones entre PRs: Stacked, Ancestry Includes, Identical Trees
+    // (RFC §5.1 precedence)
     // -------------------------------------------------------------
     for (const pr of prs) {
       const diag = diagnosticsMap.get(pr.number)!;
@@ -148,31 +163,41 @@ export class TriageAnalyzer {
         diag.stackedOnPR = parentPR.number;
       }
 
-      // 2. Ancestry includes & Identical trees (among clean PRs)
+      // 2. Identical trees (among clean PRs)
       const treeA = cleanPRTrees.get(pr.number);
-      if (treeA) {
+      if (treeA && treeA !== baseTreeOid) {
         for (const other of prs) {
           if (other.number === pr.number) continue;
           const treeB = cleanPRTrees.get(other.number);
-
-          if (treeB && treeA === treeB && treeA !== baseTreeOid) {
+          if (treeB && treeA === treeB) {
             diag.identicalTreePRs.push(other.number);
           }
+        }
+      }
+    }
 
-          // Check if pr includes other's commits: merge-base(pr, other) === other.headSha
-          try {
-            const { stdout: mbRaw } = await this.runner.exec([
-              'merge-base',
-              pr.headSha,
-              other.headSha,
-            ]);
-            const mb = mbRaw.trim();
-            if (mb === other.headSha && pr.headSha !== other.headSha) {
-              diag.includesCommitsOfPRs.push(other.number);
-            }
-          } catch {
-            // No common ancestor
-          }
+    // 3. Ancestry includes (only between PRs targeting the same base branch,
+    //    excluding stacked parent relationships; evaluate each pair once)
+    for (let i = 0; i < prs.length; i++) {
+      const prA = prs[i];
+      if (!cleanPRTrees.has(prA.number)) continue;
+      for (let j = i + 1; j < prs.length; j++) {
+        const prB = prs[j];
+        if (!cleanPRTrees.has(prB.number)) continue;
+        if (prA.baseRefName !== prB.baseRefName) continue;
+        if (prA.headSha === prB.headSha) continue;
+
+        const mbRes = await this.runner.exec(['merge-base', prA.headSha, prB.headSha]);
+        if (mbRes.exitCode !== 0) continue;
+        const mb = mbRes.stdout.trim();
+
+        const diagA = diagnosticsMap.get(prA.number)!;
+        const diagB = diagnosticsMap.get(prB.number)!;
+
+        if (mb === prB.headSha && diagA.stackedOnPR !== prB.number) {
+          diagA.includesCommitsOfPRs.push(prB.number);
+        } else if (mb === prA.headSha && diagB.stackedOnPR !== prA.number) {
+          diagB.includesCommitsOfPRs.push(prA.number);
         }
       }
     }
@@ -184,7 +209,7 @@ export class TriageAnalyzer {
     const pairMatrix: PairRecord[] = [];
 
     // Build profiles for clean PRs
-    const profiles = new Map<number, any>();
+    const profiles = new Map<number, PRPathProfile>();
     for (const prNum of cleanPrNumbers) {
       const treeOid = cleanPRTrees.get(prNum)!;
       const profile = await this.pruner.buildProfile(prNum, baseTreeOid, treeOid);

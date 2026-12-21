@@ -242,8 +242,9 @@ describe('TriageAnalyzer & Relationships (Test 6 from RFC v3.0)', () => {
     // 1. Fork safety: PR 11 must NOT be marked as stacked on PR 10!
     expect(getDiag(11).stackedOnPR).toBeUndefined();
 
-    // 2. Stacked: PR 20 is stacked on PR 19
+    // 2. Stacked: PR 20 is stacked on PR 19 (and must NOT duplicate 19 in includesCommitsOfPRs)
     expect(getDiag(20).stackedOnPR).toBe(19);
+    expect(getDiag(20).includesCommitsOfPRs).not.toContain(19);
 
     // 3. Identical trees: PR 30 and 31 recognize each other
     expect(getDiag(30).identicalTreePRs).toContain(31);
@@ -257,5 +258,85 @@ describe('TriageAnalyzer & Relationships (Test 6 from RFC v3.0)', () => {
 
     // 6. No-Op: PR 60 is detected as No-Op
     expect(getDiag(60).isNoOp).toBe(true);
+  });
+
+  it('uses true merge-base in Phase 1 when main advances after PRs branch off', async () => {
+    fixture.commitFile('shared.txt', 'original line\n', 'initial commit on main');
+    const oldMainSha = fixture.getRevParse('main');
+
+    // PR 1: disjoint change branched off old main
+    fixture.createBranch('pr-clean-old', 'main');
+    fixture.checkout('pr-clean-old');
+    fixture.commitFile('feature.txt', 'clean feature\n', 'add feature');
+    const prCleanSha = fixture.getRevParse('pr-clean-old');
+
+    // PR 2: modifies shared.txt branched off old main
+    fixture.createBranch('pr-conflict-old', 'main');
+    fixture.checkout('pr-conflict-old');
+    fixture.commitFile('shared.txt', 'pr version\n', 'modify shared in pr');
+    const prConflictSha = fixture.getRevParse('pr-conflict-old');
+
+    // Advance main: add new file and modify shared.txt (causing conflict with PR 2)
+    fixture.checkout('main');
+    fixture.commitFile('main-only.txt', 'added on main\n', 'advance main 1');
+    fixture.commitFile('shared.txt', 'main version\n', 'advance main 2');
+
+    const prs: PullRequestRef[] = [
+      {
+        number: 1,
+        title: 'Clean old PR',
+        author: 'alice',
+        headRepo: 'carlos/pr-triage',
+        headRefName: 'pr-clean-old',
+        headSha: prCleanSha,
+        baseRefName: 'main',
+        baseSha: oldMainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+      {
+        number: 2,
+        title: 'Conflicting old PR',
+        author: 'bob',
+        headRepo: 'carlos/pr-triage',
+        headRefName: 'pr-conflict-old',
+        headSha: prConflictSha,
+        baseRefName: 'main',
+        baseSha: oldMainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+    ];
+
+    const analyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo: 'carlos/pr-triage',
+      staleThreshold: 1,
+    });
+    const report = await analyzer.analyzeBase('main', prs);
+
+    const diag1 = report.diagnostics.find((d) => d.prNumber === 1)!;
+    expect(diag1.baseEvaluation.status).toBe('clean');
+    expect(diag1.commitsBehindBase).toBe(2);
+    expect(diag1.commitsAheadOfBase).toBe(1);
+    expect(diag1.isStale).toBe(true);
+    if (diag1.baseEvaluation.status === 'clean') {
+      const ls = await runner.exec(['ls-tree', '--name-only', diag1.baseEvaluation.treeOid]);
+      expect(ls.exitCode).toBe(0);
+      const files = ls.stdout.trim().split('\n');
+      expect(files).toContain('main-only.txt');
+      expect(files).toContain('feature.txt');
+    }
+
+    const diag2 = report.diagnostics.find((d) => d.prNumber === 2)!;
+    expect(diag2.baseEvaluation.status).toBe('conflict');
+    expect(diag2.commitsBehindBase).toBe(2);
+    expect(diag2.commitsAheadOfBase).toBe(1);
+    expect(diag2.isStale).toBe(true);
+  });
+
+  it('rejects invalid or flag-like baseRefName and headSha', async () => {
+    const analyzer = new TriageAnalyzer(runner, sandbox, { upstreamRepo: 'carlos/pr-triage' });
+    await expect(analyzer.analyzeBase('--help', [])).rejects.toThrow();
+    await expect(analyzer.analyzeBase('refs/heads/does-not-exist', [])).rejects.toThrow();
   });
 });
