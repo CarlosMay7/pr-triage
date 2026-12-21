@@ -1,13 +1,21 @@
 import * as crypto from 'node:crypto';
-import { MergeTrainCandidate, PairRecord } from '../types.js';
+import { MergeEvaluation, MergeTrainCandidate, PairRecord } from '../types.js';
 import { BatchMergeCoordinator } from './batch-merge.js';
-import { GitRunner } from './git-runner.js';
+import { GitExecutionMode, GitRunner } from './git-runner.js';
 import { GitSandbox } from './git-sandbox.js';
 
 export interface TrainGrouperOptions {
-  /** Reserved for future real commit-chain verification; currently tree-level only. */
+  /** When true (and prHeadShas are supplied), verifies final trains via real sequential commits. */
   verifyWithRealCommitChain?: boolean;
+  executionMode?: GitExecutionMode;
   timeoutMs?: number;
+}
+
+export interface RealCommitChainVerificationResult {
+  verified: boolean;
+  treeOid?: string;
+  failedAtPr?: number;
+  evaluation?: MergeEvaluation;
 }
 
 export class MergeTrainGrouper {
@@ -31,10 +39,11 @@ export class MergeTrainGrouper {
     baseTreeOid: string;
     prNumbers: number[];
     prTrees: Map<number, string>;
+    prHeadShas?: Map<number, string>;
     prModifiedFiles?: Map<number, string[]>;
     pairMatrix: PairRecord[];
   }): Promise<MergeTrainCandidate[]> {
-    const { baseRefName, baseTreeOid, prNumbers, prTrees, pairMatrix } = params;
+    const { baseRefName, baseSha, baseTreeOid, prNumbers, prTrees, prHeadShas, pairMatrix } = params;
     if (prNumbers.length === 0) return [];
 
     // Validate every requested PR has a projected tree OID before running merges
@@ -43,6 +52,10 @@ export class MergeTrainGrouper {
         throw new Error(`Missing projected tree OID for PR #${pr}`);
       }
     }
+
+    const executionMode: GitExecutionMode =
+      this.options.executionMode ?? (await this.runner.getVersion()).mode;
+    const useFallback = executionMode === 'commit-tree-fallback-2.40+';
 
     // 1. Build Conflict Graph: treat non-clean evaluations (conflict/error/timeout)
     //    and skipped pairs (mega_pr/time_budget_exceeded) as incompatible
@@ -89,24 +102,39 @@ export class MergeTrainGrouper {
 
     const finalCandidates: MergeTrainCandidate[] = [];
     const expelledPrs: number[] = [];
+    const syntheticCommitByTree = new Map<string, string>();
+    const getOrCreateSyntheticCommit = async (treeOid: string): Promise<string> => {
+      const existing = syntheticCommitByTree.get(treeOid);
+      if (existing) return existing;
+      const commitSha = await this.runner.commitTree(treeOid, [baseSha], 'triage-proj');
+      syntheticCommitByTree.set(treeOid, commitSha);
+      return commitSha;
+    };
 
     for (const train of tentativeTrains) {
       if (train.length === 0) continue;
 
       const verifiedTrainPrs: number[] = [train[0]];
       let currentTree = prTrees.get(train[0])!;
+      let currentBranch =
+        useFallback && train.length > 1
+          ? await getOrCreateSyntheticCommit(currentTree)
+          : currentTree;
 
       for (let i = 1; i < train.length; i++) {
         const nextPr = train[i];
         const nextTree = prTrees.get(nextPr)!;
+        const nextBranch = useFallback
+          ? await getOrCreateSyntheticCommit(nextTree)
+          : nextTree;
 
-        // Perform cumulative 3-way merge between current accumulated tree and next PR tree
+        // Perform cumulative 3-way merge between current accumulated state and next PR
         const evalMap = await coordinator.evaluateBatch([
           {
             id: `cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`,
-            base: baseTreeOid,
-            branchA: currentTree,
-            branchB: nextTree,
+            base: useFallback ? baseSha : baseTreeOid,
+            branchA: currentBranch,
+            branchB: nextBranch,
           },
         ]);
 
@@ -115,6 +143,11 @@ export class MergeTrainGrouper {
           // Success: next PR merges cleanly into the accumulated tree
           currentTree = result.treeOid;
           verifiedTrainPrs.push(nextPr);
+          if (i + 1 < train.length) {
+            currentBranch = useFallback
+              ? await getOrCreateSyntheticCommit(currentTree)
+              : currentTree;
+          }
         } else {
           // Cooperative conflict detected: expel nextPr from this train
           expelledPrs.push(nextPr);
@@ -137,12 +170,24 @@ export class MergeTrainGrouper {
         .digest('hex')
         .slice(0, 8);
 
+      const verifiedByRealCommitChain =
+        this.options.verifyWithRealCommitChain && prHeadShas
+          ? (
+              await this.verifyWithRealCommitChain(
+                baseSha,
+                verifiedTrainPrs,
+                prHeadShas,
+                this.options.timeoutMs
+              )
+            ).verified
+          : false;
+
       finalCandidates.push({
         groupId,
         baseRefName,
         orderedPrNumbers: verifiedTrainPrs,
         combinedTreeOid: currentTree,
-        verifiedByRealCommitChain: false,
+        verifiedByRealCommitChain,
         touchedFilesCount: allTouched.size,
       });
     }
@@ -156,17 +201,87 @@ export class MergeTrainGrouper {
         .digest('hex')
         .slice(0, 8);
 
+      const verifiedByRealCommitChain =
+        this.options.verifyWithRealCommitChain && prHeadShas
+          ? (
+              await this.verifyWithRealCommitChain(
+                baseSha,
+                [expelled],
+                prHeadShas,
+                this.options.timeoutMs
+              )
+            ).verified
+          : false;
+
       finalCandidates.push({
         groupId,
         baseRefName,
         orderedPrNumbers: [expelled],
         combinedTreeOid: tree,
-        verifiedByRealCommitChain: false,
+        verifiedByRealCommitChain,
         touchedFilesCount: params.prModifiedFiles?.get(expelled)?.length ?? 0,
       });
     }
 
     return finalCandidates;
+  }
+
+  /**
+   * Verifies a candidate merge train by chaining real sequential commits
+   * (`merge-tree` without forced `--merge-base` against each PR's real head commit,
+   * advancing via 2-parent `commit-tree` merges inside the sandbox).
+   */
+  public async verifyWithRealCommitChain(
+    baseSha: string,
+    orderedPrNumbers: number[],
+    prHeadShas: Map<number, string>,
+    timeoutMs?: number
+  ): Promise<RealCommitChainVerificationResult> {
+    if (orderedPrNumbers.length === 0) {
+      return { verified: false };
+    }
+
+    const coordinator = new BatchMergeCoordinator({
+      cwd: this.sandbox.repoDir,
+      sandbox: this.sandbox,
+      timeoutMs: timeoutMs ?? this.options.timeoutMs,
+    });
+
+    let currentCommit = baseSha;
+    let lastTreeOid: string | undefined;
+
+    for (let i = 0; i < orderedPrNumbers.length; i++) {
+      const prNum = orderedPrNumbers[i];
+      const prHeadSha = prHeadShas.get(prNum);
+      if (!prHeadSha) {
+        return { verified: false, failedAtPr: prNum };
+      }
+
+      const taskId = `real-chain-${i}-${prNum}`;
+      const evalMap = await coordinator.evaluateBatch([
+        {
+          id: taskId,
+          branchA: currentCommit,
+          branchB: prHeadSha,
+        },
+      ]);
+
+      const evaluation = evalMap.get(taskId);
+      if (!evaluation || evaluation.status !== 'clean') {
+        return { verified: false, failedAtPr: prNum, evaluation };
+      }
+
+      lastTreeOid = evaluation.treeOid;
+      if (i + 1 < orderedPrNumbers.length) {
+        currentCommit = await this.runner.commitTree(
+          evaluation.treeOid,
+          [currentCommit, prHeadSha],
+          `triage-train-merge #${prNum}`
+        );
+      }
+    }
+
+    return { verified: true, treeOid: lastTreeOid };
   }
 
   private pairKey(prA: number, prB: number): string {

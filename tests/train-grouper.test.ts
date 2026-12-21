@@ -180,4 +180,118 @@ describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
       })
     ).rejects.toThrow(/#2/);
   });
+
+  it('detects cooperative non-transitivity in commit-tree-fallback-2.40+ mode and verifies with real commit chain', async () => {
+    const upstreamRepo = 'carlos/pr-triage';
+
+    fixture.commitFile('src/foo/x.ts', 'x content\n', 'init x');
+    fixture.commitFile('src/foo/y.ts', 'y content\n', 'init y');
+    const mainSha = fixture.getRevParse('main');
+
+    fixture.createBranch('pr-a', 'main');
+    fixture.checkout('pr-a');
+    fixture.renameFile('src/foo/x.ts', 'src/bar/x.ts', 'move x to bar');
+    const prASha = fixture.getRevParse('pr-a');
+
+    fixture.createBranch('pr-b', 'main');
+    fixture.checkout('pr-b');
+    fixture.renameFile('src/foo/y.ts', 'src/bar/y.ts', 'move y to bar');
+    const prBSha = fixture.getRevParse('pr-b');
+
+    fixture.createBranch('pr-c', 'main');
+    fixture.checkout('pr-c');
+    fixture.commitFile('src/foo/new.ts', 'new file in foo\n', 'add new file');
+    const prCSha = fixture.getRevParse('pr-c');
+
+    fixture.checkout('main');
+
+    const prs: PullRequestRef[] = [
+      {
+        number: 101,
+        title: 'PR A',
+        author: 'devA',
+        headRepo: upstreamRepo,
+        headRefName: 'pr-a',
+        headSha: prASha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T01:00:00Z',
+      },
+      {
+        number: 102,
+        title: 'PR B',
+        author: 'devB',
+        headRepo: upstreamRepo,
+        headRefName: 'pr-b',
+        headSha: prBSha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T02:00:00Z',
+      },
+      {
+        number: 103,
+        title: 'PR C',
+        author: 'devC',
+        headRepo: upstreamRepo,
+        headRefName: 'pr-c',
+        headSha: prCSha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T03:00:00Z',
+      },
+    ];
+
+    const analyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo,
+      executionMode: 'commit-tree-fallback-2.40+',
+      verifyWithRealCommitChain: true,
+    });
+    const report = await analyzer.analyzeBase('main', prs);
+
+    const trainAB = report.mergeTrains.find(
+      (t) => t.orderedPrNumbers.includes(101) && t.orderedPrNumbers.includes(102)
+    );
+    expect(trainAB).toBeDefined();
+    expect(trainAB?.orderedPrNumbers).not.toContain(103);
+    expect(trainAB?.verifiedByRealCommitChain).toBe(true);
+
+    const trainC = report.mergeTrains.find((t) => t.orderedPrNumbers.includes(103));
+    expect(trainC?.orderedPrNumbers).toEqual([103]);
+    expect(trainC?.verifiedByRealCommitChain).toBe(true);
+
+    // Direct real commit-chain check on [101, 102, 103] must fail at PR 103
+    const grouper = new MergeTrainGrouper(runner, sandbox, { verifyWithRealCommitChain: true });
+    const headShas = new Map([
+      [101, prASha],
+      [102, prBSha],
+      [103, prCSha],
+    ]);
+    const badCheck = await grouper.verifyWithRealCommitChain(mainSha, [101, 102, 103], headShas);
+    expect(badCheck.verified).toBe(false);
+    expect(badCheck.failedAtPr).toBe(103);
+    expect(badCheck.evaluation?.status).toBe('conflict');
+
+    // Without head SHA for PR 102, verification must stay truthfully false
+    const incompleteTrains = await grouper.computeMergeTrains({
+      baseRefName: 'main',
+      baseSha: mainSha,
+      baseTreeOid: report.baseTreeOid,
+      prNumbers: [101, 102],
+      prTrees: new Map([
+        [101, report.diagnostics.find((d) => d.prNumber === 101)!.baseEvaluation.status === 'clean'
+          ? (report.diagnostics.find((d) => d.prNumber === 101)!.baseEvaluation as { status: 'clean'; treeOid: string }).treeOid
+          : ''],
+        [102, report.diagnostics.find((d) => d.prNumber === 102)!.baseEvaluation.status === 'clean'
+          ? (report.diagnostics.find((d) => d.prNumber === 102)!.baseEvaluation as { status: 'clean'; treeOid: string }).treeOid
+          : ''],
+      ]),
+      prHeadShas: new Map([[101, prASha]]),
+      pairMatrix: [],
+    });
+    expect(incompleteTrains.length).toBe(1);
+    expect(incompleteTrains[0].verifiedByRealCommitChain).toBe(false);
+  });
 });

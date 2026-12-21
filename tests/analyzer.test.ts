@@ -339,4 +339,180 @@ describe('TriageAnalyzer & Relationships (Test 6 from RFC v3.0)', () => {
     await expect(analyzer.analyzeBase('--help', [])).rejects.toThrow();
     await expect(analyzer.analyzeBase('refs/heads/does-not-exist', [])).rejects.toThrow();
   });
+
+  it('detects stale CI using lastCiBaseSha and lastCiCommitSha with fallback to commitsBehindBase', async () => {
+    fixture.commitFile('base.txt', 'v0\n', 'c0');
+    const base0 = fixture.getRevParse('main');
+
+    fixture.createBranch('pr-fresh-ci', 'main');
+    fixture.checkout('pr-fresh-ci');
+    fixture.commitFile('fresh.txt', 'fresh\n', 'fresh pr');
+    const prFreshSha = fixture.getRevParse('pr-fresh-ci');
+
+    fixture.createBranch('pr-mismatch-ci', 'main');
+    fixture.checkout('pr-mismatch-ci');
+    fixture.commitFile('mismatch1.txt', 'm1\n', 'ci commit');
+    const ciOldHeadSha = fixture.getRevParse('pr-mismatch-ci');
+    fixture.commitFile('mismatch2.txt', 'm2\n', 'new commit without ci');
+    const prMismatchSha = fixture.getRevParse('pr-mismatch-ci');
+
+    fixture.createBranch('pr-no-ci', 'main');
+    fixture.checkout('pr-no-ci');
+    fixture.commitFile('noci.txt', 'noci\n', 'no ci');
+    const prNoCiSha = fixture.getRevParse('pr-no-ci');
+
+    // Advance main by 3 commits
+    fixture.checkout('main');
+    fixture.commitFile('m1.txt', '1\n', 'main 1');
+    const base1 = fixture.getRevParse('main');
+    fixture.commitFile('m2.txt', '2\n', 'main 2');
+    fixture.commitFile('m3.txt', '3\n', 'main 3');
+    const base3 = fixture.getRevParse('main');
+
+    // PR branched off current tip, but CI ran against base0 (3 commits behind)
+    fixture.createBranch('pr-stale-ci-base', 'main');
+    fixture.checkout('pr-stale-ci-base');
+    fixture.commitFile('stale-ci.txt', 'stale\n', 'stale ci base');
+    const prStaleCiBaseSha = fixture.getRevParse('pr-stale-ci-base');
+    fixture.checkout('main');
+
+    const basePr = {
+      author: 'dev',
+      headRepo: 'carlos/pr-triage',
+      baseRefName: 'main',
+      draft: false,
+      updatedAt: '2026-10-14T00:00:00Z',
+    };
+
+    const prs: PullRequestRef[] = [
+      {
+        // Branch is 3 commits behind (> threshold 2), but CI ran against base1 (2 behind <= 2) -> NOT stale
+        ...basePr,
+        number: 1,
+        title: 'Fresh CI',
+        headRefName: 'pr-fresh-ci',
+        headSha: prFreshSha,
+        baseSha: base0,
+        lastCiCommitSha: prFreshSha,
+        lastCiBaseSha: base1,
+      },
+      {
+        // Branch is 0 commits behind, but CI ran against base0 (3 behind > 2) -> STALE
+        ...basePr,
+        number: 2,
+        title: 'Stale CI base',
+        headRefName: 'pr-stale-ci-base',
+        headSha: prStaleCiBaseSha,
+        baseSha: base3,
+        lastCiCommitSha: prStaleCiBaseSha,
+        lastCiBaseSha: base0,
+      },
+      {
+        // CI ran against current base3, but on an older head commit -> STALE
+        ...basePr,
+        number: 3,
+        title: 'Mismatched CI commit',
+        headRefName: 'pr-mismatch-ci',
+        headSha: prMismatchSha,
+        baseSha: base0,
+        lastCiCommitSha: ciOldHeadSha,
+        lastCiBaseSha: base3,
+      },
+      {
+        // No CI metadata -> falls back to commitsBehindBase (3 > 2) -> STALE
+        ...basePr,
+        number: 4,
+        title: 'No CI metadata',
+        headRefName: 'pr-no-ci',
+        headSha: prNoCiSha,
+        baseSha: base0,
+      },
+    ];
+
+    const analyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo: 'carlos/pr-triage',
+      staleThreshold: 2,
+    });
+    const report = await analyzer.analyzeBase('main', prs);
+    const getDiag = (num: number) => report.diagnostics.find((d) => d.prNumber === num)!;
+
+    expect(getDiag(1).commitsBehindBase).toBe(3);
+    expect(getDiag(1).isStale).toBe(false);
+
+    expect(getDiag(2).commitsBehindBase).toBe(0);
+    expect(getDiag(2).isStale).toBe(true);
+
+    expect(getDiag(3).isStale).toBe(true);
+
+    expect(getDiag(4).commitsBehindBase).toBe(3);
+    expect(getDiag(4).isStale).toBe(true);
+  });
+
+  it('produces identical diagnostics in commit-tree-fallback-2.40+ mode without polluting repo', async () => {
+    fixture.commitFile('shared.txt', 'line 1\nline 2\n', 'init');
+    const mainSha = fixture.getRevParse('main');
+
+    fixture.createBranch('pr-a', 'main');
+    fixture.checkout('pr-a');
+    fixture.commitFile('shared.txt', 'line 1 changed by A\nline 2\n', 'pr a');
+    const prASha = fixture.getRevParse('pr-a');
+
+    fixture.createBranch('pr-b', 'main');
+    fixture.checkout('pr-b');
+    fixture.commitFile('shared.txt', 'line 1 changed by B\nline 2\n', 'pr b');
+    const prBSha = fixture.getRevParse('pr-b');
+
+    fixture.checkout('main');
+
+    const initialConfig = fixture.readConfigFile();
+    const initialObjects = fixture.countLooseObjects();
+
+    const prs: PullRequestRef[] = [
+      {
+        number: 1,
+        title: 'PR A',
+        author: 'a',
+        headRepo: 'carlos/pr-triage',
+        headRefName: 'pr-a',
+        headSha: prASha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+      {
+        number: 2,
+        title: 'PR B',
+        author: 'b',
+        headRepo: 'carlos/pr-triage',
+        headRefName: 'pr-b',
+        headSha: prBSha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+    ];
+
+    const fallbackAnalyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo: 'carlos/pr-triage',
+      executionMode: 'commit-tree-fallback-2.40+',
+      verifyWithRealCommitChain: true,
+    });
+    const fallbackReport = await fallbackAnalyzer.analyzeBase('main', prs);
+
+    const pair = fallbackReport.pairMatrix.find((p) => p.prA === 1 && p.prB === 2)!;
+    expect(pair.status.state).toBe('evaluated');
+    if (pair.status.state === 'evaluated') {
+      expect(pair.status.evaluation.status).toBe('conflict');
+      if (pair.status.evaluation.status === 'conflict') {
+        expect(pair.status.evaluation.conflicts.some((c) => c.category === 'content')).toBe(true);
+      }
+    }
+
+    expect(fallbackReport.mergeTrains.length).toBe(2);
+    expect(fallbackReport.mergeTrains.every((t) => t.verifiedByRealCommitChain === true)).toBe(true);
+    expect(fixture.readConfigFile()).toBe(initialConfig);
+    expect(fixture.countLooseObjects()).toBe(initialObjects);
+  });
 });

@@ -24,17 +24,12 @@ jobs:
         env:
           - os: ubuntu-latest
             git-version: '2.40.4'
-            # TODO: remove when commit-tree fallback lands
-            allow-test-failure: true
           - os: ubuntu-latest
             git-version: '2.45.4'
-            allow-test-failure: false
           - os: ubuntu-latest
             git-version: 'latest'
-            allow-test-failure: false
           - os: windows-latest
             git-version: 'default'
-            allow-test-failure: false
 
     steps:
       - name: Checkout repository
@@ -127,6 +122,4 @@ jobs:
         run: npm run build
 
       - name: Run Vitest Suite
-        # TODO: remove when commit-tree fallback lands
-        continue-on-error: ${{ matrix.env.allow-test-failure }}
         run: npm test

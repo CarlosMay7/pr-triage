@@ -1,12 +1,23 @@
 import { spawn } from 'node:child_process';
 import { GitSandbox } from './git-sandbox.js';
 
+export type GitExecutionMode = 'native-trees-2.45+' | 'commit-tree-fallback-2.40+';
+
+const OID_HEX_REGEX = /^[0-9a-f]{40,64}$/i;
+
+const SYNTHETIC_COMMIT_ENV: NodeJS.ProcessEnv = {
+  GIT_AUTHOR_NAME: 'pr-triage',
+  GIT_AUTHOR_EMAIL: 'pr-triage@local',
+  GIT_COMMITTER_NAME: 'pr-triage',
+  GIT_COMMITTER_EMAIL: 'pr-triage@local',
+};
+
 export interface GitVersionInfo {
   raw: string;
   major: number;
   minor: number;
   patch: number;
-  mode: 'native-trees-2.45+' | 'commit-tree-fallback-2.40+';
+  mode: GitExecutionMode;
 }
 
 export interface GitExecResult {
@@ -70,12 +81,14 @@ export class GitRunner {
       useSandbox?: boolean;
       useDefaultArgs?: boolean;
       stdin?: string | Buffer;
+      env?: NodeJS.ProcessEnv;
     }
   ): Promise<GitExecResult> {
     const useSandbox = options?.useSandbox ?? true;
     const useDefaultArgs = options?.useDefaultArgs ?? true;
 
-    const env = useSandbox && this.sandbox ? this.sandbox.getEnv() : process.env;
+    const baseEnv = useSandbox && this.sandbox ? this.sandbox.getEnv() : process.env;
+    const env = options?.env ? { ...baseEnv, ...options.env } : baseEnv;
     const defaultArgs = useDefaultArgs && this.sandbox ? this.sandbox.getDefaultArgs() : [];
     const finalArgs = [...defaultArgs, ...args];
 
@@ -121,5 +134,39 @@ export class GitRunner {
         });
       });
     });
+  }
+
+  /**
+   * Creates a synthetic commit object for the given tree OID and parent commit OIDs
+   * inside the active sandbox object store without touching refs or user config.
+   */
+  public async commitTree(
+    treeOid: string,
+    parents: string[],
+    message = 'triage-proj',
+    timeout?: number
+  ): Promise<string> {
+    if (!OID_HEX_REGEX.test(treeOid)) {
+      throw new Error(`Invalid tree OID for commit-tree: "${treeOid}"`);
+    }
+    for (const parent of parents) {
+      if (!OID_HEX_REGEX.test(parent)) {
+        throw new Error(`Invalid parent OID for commit-tree: "${parent}"`);
+      }
+    }
+
+    const args = ['commit-tree', '--no-gpg-sign', treeOid];
+    for (const parent of parents) {
+      args.push('-p', parent);
+    }
+    args.push('-m', message);
+
+    const res = await this.exec(args, { env: SYNTHETIC_COMMIT_ENV, timeout });
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      throw new Error(
+        `git commit-tree failed for tree ${treeOid} (exit ${res.exitCode}): ${res.stderr.trim()}`
+      );
+    }
+    return res.stdout.trim();
   }
 }
