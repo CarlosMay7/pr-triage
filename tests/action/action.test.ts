@@ -365,7 +365,12 @@ describe('GitHub Action runner', () => {
 
       const summaryBytes = fs.readFileSync(summaryFile);
       expect(summaryBytes.byteLength).toBeLessThanOrEqual(GITHUB_STEP_SUMMARY_MAX_BYTES);
-      expect(summaryBytes.toString('utf8')).toContain('org/repo');
+      const summaryText = summaryBytes.toString('utf8');
+      expect(summaryText).toContain('org/repo');
+      expect(summaryText).toContain('**Git 2.45.0**');
+      expect(summaryText).not.toMatch(/Git\s+git\s+version/i);
+      expect(summaryText).toContain('## Base Branch: `main`');
+      expect(summaryText).toContain('Batch 1 (train-0001)</b>: 1 PR ');
 
       const outputsText = fs.readFileSync(outputFile, 'utf8');
       expect(outputsText).toContain('total-prs<<');
