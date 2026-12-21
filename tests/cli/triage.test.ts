@@ -97,8 +97,16 @@ describe('runTriage end-to-end (offline with GitFixture + bare origin)', () => {
     authorRepo.checkout('pr-5');
     const pr5Sha = authorRepo.commitFile('src/beta.ts', 'export const beta = 5;\n', 'add beta');
 
+    // PR #6: touches 3 files (used to test mega_pr attribution with maxFilesPerPR: 2)
     authorRepo.checkout('main');
-    prShas = { 1: pr1Sha, 2: pr2Sha, 3: pr3Sha, 4: pr4Sha, 5: pr5Sha };
+    authorRepo.createBranch('pr-6', 'main');
+    authorRepo.checkout('pr-6');
+    authorRepo.commitFile('src/m1.ts', 'export const m1 = 1;\n', 'm1');
+    authorRepo.commitFile('src/m2.ts', 'export const m2 = 2;\n', 'm2');
+    const pr6Sha = authorRepo.commitFile('src/m3.ts', 'export const m3 = 3;\n', 'm3');
+
+    authorRepo.checkout('main');
+    prShas = { 1: pr1Sha, 2: pr2Sha, 3: pr3Sha, 4: pr4Sha, 5: pr5Sha, 6: pr6Sha };
 
     bareOrigin = createBareOriginFrom(authorRepo);
     for (const [num, sha] of Object.entries(prShas)) {
@@ -106,7 +114,7 @@ describe('runTriage end-to-end (offline with GitFixture + bare origin)', () => {
         cwd: bareOrigin.bareDir,
       });
     }
-    execFileSync('git', ['branch', '-D', 'pr-1', 'pr-2', 'pr-3', 'pr-4', 'pr-5'], {
+    execFileSync('git', ['branch', '-D', 'pr-1', 'pr-2', 'pr-3', 'pr-4', 'pr-5', 'pr-6'], {
       cwd: bareOrigin.bareDir,
     });
   }, 30_000);
@@ -300,6 +308,97 @@ describe('runTriage end-to-end (offline with GitFixture + bare origin)', () => {
     expect(report.reportsByBase['main']).toBeDefined();
     expect(report.reportsByBase['main'].baseRefName).toBe('main');
     expect(report.reportsByBase['main'].baseSha).toBe(mainSha);
+    expect(report.reportsByBase['main'].mergeTrains.length).toBeGreaterThan(0);
+    for (const train of report.reportsByBase['main'].mergeTrains) {
+      expect(train.baseRefName).toBe('main');
+    }
+    expect(localRepo.git(['for-each-ref', 'refs/triage/'])).toBe('');
+  });
+
+  it('attributes skipped mega_pr only to the PR exceeding maxFilesPerPR', async () => {
+    const mockFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      makeGraphQLResponse([
+        {
+          number: 1,
+          title: 'feat: alpha',
+          author: { login: 'alice' },
+          headRepository: { nameWithOwner: 'org/repo' },
+          headRefName: 'pr-1',
+          headRefOid: prShas[1],
+          baseRefName: 'main',
+          baseRefOid: mainSha,
+          isDraft: false,
+          updatedAt: '2026-12-21T00:00:00Z',
+        },
+        {
+          number: 5,
+          title: 'feat: beta',
+          author: { login: 'dave' },
+          headRepository: { nameWithOwner: 'org/repo' },
+          headRefName: 'pr-5',
+          headRefOid: prShas[5],
+          baseRefName: 'main',
+          baseRefOid: mainSha,
+          isDraft: false,
+          updatedAt: '2026-12-21T00:00:00Z',
+        },
+        {
+          number: 6,
+          title: 'feat: mega',
+          author: { login: 'eve' },
+          headRepository: { nameWithOwner: 'org/repo' },
+          headRefName: 'pr-6',
+          headRefOid: prShas[6],
+          baseRefName: 'main',
+          baseRefOid: mainSha,
+          isDraft: false,
+          updatedAt: '2026-12-21T00:00:00Z',
+        },
+      ])
+    );
+
+    const report = await runTriage({
+      owner: 'org',
+      repo: 'repo',
+      token: 'tok_offline',
+      repoDir: localRepo.dir,
+      maxFilesPerPR: 2,
+      fetch: mockFetch,
+    });
+
+    expect(report.partial).toBe(false);
+    expect(report.skippedPRs).toEqual([{ prNumber: 6, reason: 'mega_pr' }]);
+    expect(localRepo.git(['for-each-ref', 'refs/triage/'])).toBe('');
+  });
+
+  it('rejects flag-like baseRefName before invoking git rev-parse', async () => {
+    const mockFetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      makeGraphQLResponse([
+        {
+          number: 1,
+          title: 'feat: bad base',
+          author: { login: 'alice' },
+          headRepository: { nameWithOwner: 'org/repo' },
+          headRefName: 'pr-1',
+          headRefOid: prShas[1],
+          baseRefName: '--verify',
+          baseRefOid: mainSha,
+          isDraft: false,
+          updatedAt: '2026-12-21T00:00:00Z',
+        },
+      ])
+    );
+
+    await expect(
+      runTriage({
+        owner: 'org',
+        repo: 'repo',
+        token: 'tok_offline',
+        repoDir: localRepo.dir,
+        fetch: mockFetch,
+      })
+    ).rejects.toThrow(/Invalid git ref/);
+
     expect(localRepo.git(['for-each-ref', 'refs/triage/'])).toBe('');
   });
 

@@ -7,6 +7,7 @@ import {
   parseCliArgs,
   parseOwnerRepo,
   parseRemoteRepo,
+  redactUrlCredentials,
   resolveToken,
 } from '../../src/cli/index.js';
 import type { TriageReport } from '../../src/types.js';
@@ -84,6 +85,23 @@ describe('CLI helpers and argument parsing', () => {
       expect(parseRemoteRepo('https://github.com/only-owner')).toBeNull();
       expect(parseRemoteRepo('https://github.com/a/b/c.git')).toBeNull();
       expect(parseRemoteRepo('https://github.com/../secret')).toBeNull();
+    });
+  });
+
+  describe('redactUrlCredentials', () => {
+    it('redacts embedded userinfo from URLs and SCP remotes', () => {
+      expect(
+        redactUrlCredentials('https://x-access-token:ghs_secret@github.com/org/repo/extra.git')
+      ).toBe('https://***@github.com/org/repo/extra.git');
+      expect(redactUrlCredentials('https://user@host.example/a/b/c')).toBe(
+        'https://***@host.example/a/b/c'
+      );
+      expect(redactUrlCredentials('user:secret@host.example:a/b/c')).toBe(
+        'user:***@host.example:a/b/c'
+      );
+      expect(redactUrlCredentials('https://github.com/org/repo.git')).toBe(
+        'https://github.com/org/repo.git'
+      );
     });
   });
 

@@ -167,6 +167,12 @@ export function parseRemoteRepo(remoteUrl: string): RepoSlug | null {
   return { owner, repo };
 }
 
+export function redactUrlCredentials(url: string): string {
+  return url
+    .replace(/(\/\/)[^/@\s]+@/, '$1***@')
+    .replace(/^([^/@:\s]+):[^/@\s]+@/, '$1:***@');
+}
+
 function detectRepoFromGit(cwd: string): RepoSlug {
   let remoteUrl: string;
   try {
@@ -185,7 +191,7 @@ function detectRepoFromGit(cwd: string): RepoSlug {
   const parsed = parseRemoteRepo(remoteUrl);
   if (!parsed) {
     throw new Error(
-      `Could not parse owner/repo from origin URL "${remoteUrl}". Pass --repo owner/name explicitly.`
+      `Could not parse owner/repo from origin URL "${redactUrlCredentials(remoteUrl)}". Pass --repo owner/name explicitly.`
     );
   }
   return parsed;
@@ -215,6 +221,7 @@ function defaultExecGhToken(): string | null {
     const out = execFileSync('gh', ['auth', 'token'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
     }).trim();
     return out || null;
   } catch {
