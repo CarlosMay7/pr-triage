@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { GitFixture } from './helpers/git-fixture.js';
 import { GitSandbox } from '../src/core/git-sandbox.js';
 import { BatchMergeCoordinator, MergeTask, assertValidGitRef } from '../src/core/batch-merge.js';
-import { parseMergeTreeBlock } from '../src/core/binary-parser.js';
+import { categorizeConflict, parseMergeTreeBlock } from '../src/core/binary-parser.js';
 
 describe('Binary Parser & Batch Coordinator (Test 4 from RFC v3.0)', () => {
   let fixture: GitFixture;
@@ -148,5 +148,11 @@ describe('Binary Parser & Batch Coordinator (Test 4 from RFC v3.0)', () => {
       // Partial prefix '0d4e4b99' was NOT corrupted
       expect(msg).toContain('0d4e4b99');
     }
+  });
+
+  it('categorizes directory rename split separately from file_location', () => {
+    expect(categorizeConflict('CONFLICT (directory rename split)')).toBe('directory_rename_split');
+    expect(categorizeConflict('CONFLICT (file location)')).toBe('file_location');
+    expect(categorizeConflict('CONFLICT (directory rename suggested)')).toBe('file_location');
   });
 });
