@@ -5,7 +5,9 @@ import { GitRunner } from './git-runner.js';
 import { GitSandbox } from './git-sandbox.js';
 
 export interface TrainGrouperOptions {
+  /** Reserved for future real commit-chain verification; currently tree-level only. */
   verifyWithRealCommitChain?: boolean;
+  timeoutMs?: number;
 }
 
 export class MergeTrainGrouper {
@@ -32,16 +34,25 @@ export class MergeTrainGrouper {
     prModifiedFiles?: Map<number, string[]>;
     pairMatrix: PairRecord[];
   }): Promise<MergeTrainCandidate[]> {
-    const { baseRefName, baseSha, baseTreeOid, prNumbers, prTrees, pairMatrix } = params;
+    const { baseRefName, baseTreeOid, prNumbers, prTrees, pairMatrix } = params;
     if (prNumbers.length === 0) return [];
 
-    // 1. Build Conflict Graph: Set of pairwise conflicting pairs
+    // Validate every requested PR has a projected tree OID before running merges
+    for (const pr of prNumbers) {
+      if (!prTrees.has(pr)) {
+        throw new Error(`Missing projected tree OID for PR #${pr}`);
+      }
+    }
+
+    // 1. Build Conflict Graph: treat non-clean evaluations (conflict/error/timeout)
+    //    and skipped pairs (mega_pr/time_budget_exceeded) as incompatible
     const conflictSet = new Set<string>();
     for (const record of pairMatrix) {
-      if (record.status.state === 'evaluated') {
-        if (record.status.evaluation.status === 'conflict' || record.status.evaluation.status === 'error') {
-          conflictSet.add(this.pairKey(record.prA, record.prB));
-        }
+      if (
+        (record.status.state === 'evaluated' && record.status.evaluation.status !== 'clean') ||
+        record.status.state === 'skipped'
+      ) {
+        conflictSet.add(this.pairKey(record.prA, record.prB));
       }
     }
 
@@ -73,6 +84,7 @@ export class MergeTrainGrouper {
     const coordinator = new BatchMergeCoordinator({
       cwd: this.sandbox.repoDir,
       sandbox: this.sandbox,
+      timeoutMs: this.options.timeoutMs,
     });
 
     const finalCandidates: MergeTrainCandidate[] = [];
@@ -130,7 +142,7 @@ export class MergeTrainGrouper {
         baseRefName,
         orderedPrNumbers: verifiedTrainPrs,
         combinedTreeOid: currentTree,
-        verifiedByRealCommitChain: true,
+        verifiedByRealCommitChain: false,
         touchedFilesCount: allTouched.size,
       });
     }
@@ -149,7 +161,7 @@ export class MergeTrainGrouper {
         baseRefName,
         orderedPrNumbers: [expelled],
         combinedTreeOid: tree,
-        verifiedByRealCommitChain: true,
+        verifiedByRealCommitChain: false,
         touchedFilesCount: params.prModifiedFiles?.get(expelled)?.length ?? 0,
       });
     }

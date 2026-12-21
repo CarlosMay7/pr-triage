@@ -3,6 +3,7 @@ import { GitFixture } from './helpers/git-fixture.js';
 import { GitSandbox } from '../src/core/git-sandbox.js';
 import { GitRunner } from '../src/core/git-runner.js';
 import { TriageAnalyzer } from '../src/core/analyzer.js';
+import { MergeTrainGrouper } from '../src/core/train-grouper.js';
 import { PullRequestRef } from '../src/types.js';
 
 describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
@@ -97,6 +98,7 @@ describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
       (p) => (p.prA === 101 && p.prB === 102) || (p.prA === 102 && p.prB === 101)
     );
     expect(pairAB).toBeDefined();
+    expect(['pruned', 'evaluated']).toContain(pairAB?.status.state);
     if (pairAB?.status.state === 'evaluated') {
       expect(pairAB.status.evaluation.status).toBe('clean');
     }
@@ -106,6 +108,7 @@ describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
       (p) => (p.prA === 101 && p.prB === 103) || (p.prA === 103 && p.prB === 101)
     );
     expect(pairAC).toBeDefined();
+    expect(['pruned', 'evaluated']).toContain(pairAC?.status.state);
     if (pairAC?.status.state === 'evaluated') {
       expect(pairAC.status.evaluation.status).toBe('clean');
     }
@@ -115,6 +118,7 @@ describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
       (p) => (p.prA === 102 && p.prB === 103) || (p.prA === 103 && p.prB === 102)
     );
     expect(pairBC).toBeDefined();
+    expect(['pruned', 'evaluated']).toContain(pairBC?.status.state);
     if (pairBC?.status.state === 'evaluated') {
       expect(pairBC.status.evaluation.status).toBe('clean');
     }
@@ -127,10 +131,53 @@ describe('Merge Trains & Non-Transitivity (Test 5 from RFC v3.0)', () => {
     );
     expect(trainWithAandB).toBeDefined();
     expect(trainWithAandB?.orderedPrNumbers).not.toContain(103);
+    expect(trainWithAandB?.verifiedByRealCommitChain).toBe(false);
 
     // PR 103 must be in its own train
     const trainWithC = report.mergeTrains.find((t) => t.orderedPrNumbers.includes(103));
     expect(trainWithC).toBeDefined();
     expect(trainWithC?.orderedPrNumbers).toEqual([103]);
+    expect(trainWithC?.verifiedByRealCommitChain).toBe(false);
+  });
+
+  it('separates timeout and skipped (mega_pr) pairs into distinct trains', async () => {
+    fixture.commitFile('base.txt', 'base\n', 'init');
+    const mainSha = fixture.getRevParse('main');
+    const mainTree = fixture.getTreeOid('main');
+
+    const grouper = new MergeTrainGrouper(runner, sandbox);
+    const trains = await grouper.computeMergeTrains({
+      baseRefName: 'main',
+      baseSha: mainSha,
+      baseTreeOid: mainTree,
+      prNumbers: [1, 2, 3],
+      prTrees: new Map([
+        [1, mainTree],
+        [2, mainTree],
+        [3, mainTree],
+      ]),
+      pairMatrix: [
+        { prA: 1, prB: 2, status: { state: 'evaluated', evaluation: { status: 'timeout', timeoutMs: 100 } } },
+        { prA: 1, prB: 3, status: { state: 'skipped', reason: 'mega_pr' } },
+        { prA: 2, prB: 3, status: { state: 'skipped', reason: 'mega_pr' } },
+      ],
+    });
+
+    expect(trains.map((t) => t.orderedPrNumbers)).toEqual([[1], [2], [3]]);
+    expect(trains.every((t) => t.verifiedByRealCommitChain === false)).toBe(true);
+  });
+
+  it('throws an explicit error when a PR tree OID is missing', async () => {
+    const grouper = new MergeTrainGrouper(runner, sandbox);
+    await expect(
+      grouper.computeMergeTrains({
+        baseRefName: 'main',
+        baseSha: 'abc',
+        baseTreeOid: 'def',
+        prNumbers: [1, 2],
+        prTrees: new Map([[1, 'tree1']]),
+        pairMatrix: [],
+      })
+    ).rejects.toThrow(/#2/);
   });
 });

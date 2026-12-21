@@ -299,7 +299,9 @@ export class TriageAnalyzer {
     // -------------------------------------------------------------
     // FASE 3: Merge Train Grouping & Cumulative Validation
     // -------------------------------------------------------------
-    const grouper = new MergeTrainGrouper(this.runner, this.sandbox);
+    const grouper = new MergeTrainGrouper(this.runner, this.sandbox, {
+      timeoutMs: this.options.timeBudgetMs,
+    });
     const prModifiedFiles = new Map<number, string[]>();
     for (const [prNum, prof] of profiles.entries()) {
       prModifiedFiles.set(prNum, prof.modifiedFiles);
