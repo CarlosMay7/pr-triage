@@ -472,4 +472,89 @@ describe('Performance, Worker Pool & Time Budget', () => {
     expect(expiredRes.evaluation?.status).toBe('timeout');
     expect(commitTreeSpy).not.toHaveBeenCalled();
   });
+
+  it('sets partial: true when time budget expires mid-Phase 3 and tolerates early timeout errors', async () => {
+    const upstreamRepo = 'carlos/pr-triage';
+    fixture.commitFile('a.txt', 'a\n', 'init a');
+    fixture.commitFile('b.txt', 'b\n', 'init b');
+    const mainSha = fixture.getRevParse('main');
+
+    fixture.createBranch('pr-1', 'main');
+    fixture.checkout('pr-1');
+    fixture.commitFile('a.txt', 'a1\n', 'pr 1');
+    const pr1Sha = fixture.getRevParse('pr-1');
+
+    fixture.createBranch('pr-2', 'main');
+    fixture.checkout('pr-2');
+    fixture.commitFile('b.txt', 'b2\n', 'pr 2');
+    const pr2Sha = fixture.getRevParse('pr-2');
+    fixture.checkout('main');
+
+    const prs: PullRequestRef[] = [
+      {
+        number: 1,
+        title: 'PR 1',
+        author: 'a',
+        headRepo: upstreamRepo,
+        headRefName: 'pr-1',
+        headSha: pr1Sha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+      {
+        number: 2,
+        title: 'PR 2',
+        author: 'b',
+        headRepo: upstreamRepo,
+        headRefName: 'pr-2',
+        headSha: pr2Sha,
+        baseRefName: 'main',
+        baseSha: mainSha,
+        draft: false,
+        updatedAt: '2026-10-14T00:00:00Z',
+      },
+    ];
+
+    // 1. Mid-Phase 3 clock expiry marks report.partial = true even though Phase 1 & 2 finished in time
+    let fakeNow = 1000;
+    const origCommitTree = runner.commitTree.bind(runner);
+    const commitTreeSpy = vi.spyOn(runner, 'commitTree').mockImplementation(async (...args) => {
+      // Simulate clock crossing deadline during Phase 3 commit-tree fallback
+      fakeNow = 5000;
+      return origCommitTree(...args);
+    });
+
+    const analyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo,
+      executionMode: 'commit-tree-fallback-2.40+',
+      timeBudgetMs: 500,
+      now: () => fakeNow,
+    });
+    const report = await analyzer.analyzeBase('main', prs);
+
+    expect(commitTreeSpy).toHaveBeenCalled();
+    expect(report.partial).toBe(true);
+    expect(report.mergeTrains.length).toBe(2);
+
+    // 2. Early timer firing (timeout error BEFORE fakeNow >= deadlineMs) degrades gracefully instead of throwing
+    commitTreeSpy.mockRestore();
+    fakeNow = 1000;
+    const origExec = runner.exec.bind(runner);
+    vi.spyOn(runner, 'exec').mockImplementation(async (args, opts) => {
+      if (args[0] === 'rev-list' && args[1] === '--left-right') {
+        throw new Error('Git command timed out after 499ms: git rev-list');
+      }
+      return origExec(args, opts);
+    });
+
+    const earlyTimeoutAnalyzer = new TriageAnalyzer(runner, sandbox, {
+      upstreamRepo,
+      timeBudgetMs: 500,
+      now: () => fakeNow,
+    });
+    const earlyReport = await earlyTimeoutAnalyzer.analyzeBase('main', prs);
+    expect(earlyReport.partial).toBe(true);
+  });
 });

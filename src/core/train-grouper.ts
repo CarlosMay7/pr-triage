@@ -12,6 +12,7 @@ export interface TrainGrouperOptions {
   concurrency?: number;
   deadlineMs?: number;
   now?: () => number;
+  onBudgetExceeded?: () => void;
 }
 
 export interface RealCommitChainVerificationResult {
@@ -157,13 +158,15 @@ export class MergeTrainGrouper {
 
       if (useFallback && train.length > 1) {
         if (this.isBudgetExceeded()) {
+          this.options.onBudgetExceeded?.();
           expelledPrs.push(...train.slice(1));
           startIndex = train.length;
         } else {
           try {
             currentBranch = await getOrCreateSyntheticCommit(currentTree);
           } catch (err) {
-            if (isTimeoutError(err) && this.isBudgetExceeded()) {
+            if (isTimeoutError(err)) {
+              this.options.onBudgetExceeded?.();
               expelledPrs.push(...train.slice(1));
               startIndex = train.length;
             } else {
@@ -175,6 +178,7 @@ export class MergeTrainGrouper {
 
       for (let i = startIndex; i < train.length; i++) {
         if (this.isBudgetExceeded()) {
+          this.options.onBudgetExceeded?.();
           expelledPrs.push(...train.slice(i));
           break;
         }
@@ -186,7 +190,8 @@ export class MergeTrainGrouper {
           try {
             nextBranch = await getOrCreateSyntheticCommit(nextTree);
           } catch (err) {
-            if (isTimeoutError(err) && this.isBudgetExceeded()) {
+            if (isTimeoutError(err)) {
+              this.options.onBudgetExceeded?.();
               expelledPrs.push(...train.slice(i));
               break;
             }
@@ -215,13 +220,15 @@ export class MergeTrainGrouper {
           if (i + 1 < train.length) {
             if (useFallback) {
               if (this.isBudgetExceeded()) {
+                this.options.onBudgetExceeded?.();
                 expelledPrs.push(...train.slice(i + 1));
                 break;
               }
               try {
                 currentBranch = await getOrCreateSyntheticCommit(currentTree);
               } catch (err) {
-                if (isTimeoutError(err) && this.isBudgetExceeded()) {
+                if (isTimeoutError(err)) {
+                  this.options.onBudgetExceeded?.();
                   expelledPrs.push(...train.slice(i + 1));
                   break;
                 }
@@ -231,7 +238,8 @@ export class MergeTrainGrouper {
               currentBranch = currentTree;
             }
           }
-        } else if (result && result.status === 'timeout' && this.isBudgetExceeded()) {
+        } else if (result && result.status === 'timeout') {
+          this.options.onBudgetExceeded?.();
           expelledPrs.push(...train.slice(i));
           break;
         } else {
@@ -288,6 +296,9 @@ export class MergeTrainGrouper {
         .digest('hex')
         .slice(0, 8);
 
+      if (this.options.verifyWithRealCommitChain && prHeadShas && this.isBudgetExceeded()) {
+        this.options.onBudgetExceeded?.();
+      }
       const verifiedByRealCommitChain =
         this.options.verifyWithRealCommitChain && prHeadShas && !this.isBudgetExceeded()
           ? (
@@ -356,6 +367,7 @@ export class MergeTrainGrouper {
       }
 
       if (this.isBudgetExceeded(effectiveDeadline)) {
+        this.options.onBudgetExceeded?.();
         return {
           verified: false,
           failedAtPr: prNum,
@@ -377,6 +389,9 @@ export class MergeTrainGrouper {
 
       const evaluation = evalMap.get(taskId);
       if (!evaluation || evaluation.status !== 'clean') {
+        if (evaluation?.status === 'timeout') {
+          this.options.onBudgetExceeded?.();
+        }
         return { verified: false, failedAtPr: prNum, evaluation };
       }
 
@@ -384,6 +399,7 @@ export class MergeTrainGrouper {
       if (i + 1 < orderedPrNumbers.length) {
         const remaining = this.remainingTimeoutMs(effectiveTimeout, effectiveDeadline);
         if (effectiveDeadline !== undefined && (remaining ?? 0) <= 0) {
+          this.options.onBudgetExceeded?.();
           return {
             verified: false,
             failedAtPr: prNum,
@@ -398,7 +414,8 @@ export class MergeTrainGrouper {
             remaining
           );
         } catch (err) {
-          if (isTimeoutError(err) && this.isBudgetExceeded(effectiveDeadline)) {
+          if (isTimeoutError(err)) {
+            this.options.onBudgetExceeded?.();
             return {
               verified: false,
               failedAtPr: prNum,

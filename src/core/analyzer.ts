@@ -195,7 +195,7 @@ export class TriageAnalyzer {
           }
         }
       } catch (err) {
-        if (isTimeoutError(err) && isBudgetExceeded()) {
+        if (isTimeoutError(err)) {
           partial = true;
         } else {
           throw err;
@@ -231,7 +231,7 @@ export class TriageAnalyzer {
           }
         }
       } catch (err) {
-        if (isTimeoutError(err) && isBudgetExceeded()) {
+        if (isTimeoutError(err)) {
           partial = true;
         } else {
           throw err;
@@ -379,7 +379,7 @@ export class TriageAnalyzer {
             commitSets.set(pr.number, set);
           }
         } catch (err) {
-          if (isTimeoutError(err) && isBudgetExceeded()) {
+          if (isTimeoutError(err)) {
             partial = true;
           } else {
             throw err;
@@ -460,7 +460,7 @@ export class TriageAnalyzer {
             }
           }
         } catch (err) {
-          if (isTimeoutError(err) && isBudgetExceeded()) {
+          if (isTimeoutError(err)) {
             partial = true;
           } else {
             throw err;
@@ -584,7 +584,7 @@ export class TriageAnalyzer {
               branchB: commitB,
             });
           } catch (err) {
-            if (isTimeoutError(err) && isBudgetExceeded()) {
+            if (isTimeoutError(err)) {
               partial = true;
               pairMatrix.push({
                 prA,
@@ -673,6 +673,9 @@ export class TriageAnalyzer {
       concurrency,
       deadlineMs,
       now,
+      onBudgetExceeded: () => {
+        partial = true;
+      },
     });
     const prModifiedFiles = new Map<number, string[]>();
     for (const [prNum, prof] of profiles.entries()) {
@@ -702,6 +705,10 @@ export class TriageAnalyzer {
       prModifiedFiles,
       pairMatrix,
     });
+
+    if (mergeCandidateNumbers.length > 0 && isBudgetExceeded()) {
+      partial = true;
+    }
 
     return {
       baseRefName,
