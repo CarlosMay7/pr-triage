@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GitFixture } from './helpers/git-fixture.js';
+import { GitRunner, type GitExecutionMode } from '../src/core/git-runner.js';
 import {
   checkAgainstMergeQueue,
   formatMergeQueueConsole,
@@ -268,7 +269,13 @@ describe('GitHub Merge Queue Pre-Check (checkAgainstMergeQueue)', () => {
     pushPrRef('cand', 32);
     fixture.checkout('main');
 
-    for (const mode of ['native-trees-2.45+', 'commit-tree-fallback-2.40+'] as const) {
+    const version = await new GitRunner(fixture.dir).getVersion();
+    const modesToTest: GitExecutionMode[] =
+      version.mode === 'native-trees-2.45+'
+        ? ['native-trees-2.45+', 'commit-tree-fallback-2.40+']
+        : ['commit-tree-fallback-2.40+'];
+
+    for (const mode of modesToTest) {
       const report = await checkAgainstMergeQueue({
         owner: 'owner',
         repo: 'repo',
