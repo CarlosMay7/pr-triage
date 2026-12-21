@@ -6,9 +6,35 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Node ${{ matrix.node-version }} / ${{ matrix.env.os }} / Git ${{ matrix.env.git-version }}
+    runs-on: ${{ matrix.env.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
+        env:
+          - os: ubuntu-latest
+            git-version: '2.40.4'
+            # TODO: remove when commit-tree fallback lands
+            allow-test-failure: true
+          - os: ubuntu-latest
+            git-version: '2.45.4'
+            allow-test-failure: false
+          - os: ubuntu-latest
+            git-version: 'latest'
+            allow-test-failure: false
+          - os: windows-latest
+            git-version: 'default'
+            allow-test-failure: false
 
     steps:
       - name: Checkout repository
@@ -16,11 +42,81 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
+      - name: Cache Git ${{ matrix.env.git-version }}
+        id: cache-git
+        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/git-${{ matrix.env.git-version }}
+          key: git-source-${{ runner.os }}-${{ runner.arch }}-${{ matrix.env.git-version }}-v1
+
+      - name: Build and install Git ${{ matrix.env.git-version }}
+        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest' && steps.cache-git.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GIT_VERSION="${{ matrix.env.git-version }}"
+          GIT_PREFIX="$HOME/.local/git-${GIT_VERSION}"
+          BUILD_DIR="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_DIR"' EXIT
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            make gcc libz-dev libssl-dev libcurl4-openssl-dev libexpat1-dev xz-utils
+
+          curl -fsSL --retry 3 \
+            "https://www.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" \
+            -o "$BUILD_DIR/git.tar.xz"
+          tar -xf "$BUILD_DIR/git.tar.xz" -C "$BUILD_DIR" --strip-components=1
+
+          make -C "$BUILD_DIR" -j"$(nproc)" \
+            prefix="$GIT_PREFIX" \
+            NO_GETTEXT=YesPlease \
+            NO_TCLTK=YesPlease \
+            NO_PERL=YesPlease \
+            NO_PYTHON=YesPlease \
+            all
+          make -C "$BUILD_DIR" \
+            prefix="$GIT_PREFIX" \
+            NO_GETTEXT=YesPlease \
+            NO_TCLTK=YesPlease \
+            NO_PERL=YesPlease \
+            NO_PYTHON=YesPlease \
+            install
+
+      - name: Add Git ${{ matrix.env.git-version }} to PATH
+        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GIT_PREFIX="$HOME/.local/git-${{ matrix.env.git-version }}"
+          echo "$GIT_PREFIX/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Git version
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALLED="$(git --version)"
+          echo "Git binary: $(command -v git)"
+          echo "Git version: $INSTALLED"
+          EXPECTED="${{ matrix.env.git-version }}"
+          if [[ "$EXPECTED" != "latest" && "$EXPECTED" != "default" ]]; then
+            if [[ "$INSTALLED" != "git version ${EXPECTED}"* ]]; then
+              echo "::error::Expected Git ${EXPECTED}, got ${INSTALLED}"
+              exit 1
+            fi
+          fi
+
+      - name: Setup Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
           cache: 'npm'
+
+      - name: Show Node.js and npm versions
+        run: |
+          node --version
+          npm --version
 
       - name: Install dependencies
         run: npm ci
@@ -29,4 +125,6 @@ jobs:
         run: npm run build
 
       - name: Run Vitest Suite
+        # TODO: remove when commit-tree fallback lands
+        continue-on-error: ${{ matrix.env.allow-test-failure }}
         run: npm test
