@@ -52,27 +52,28 @@ export class MarkdownFormatter {
 
     lines.push(`# 🚦 PR Triage Report: \`${MarkdownFormatter.sanitizeCode(report.repo)}\``);
     lines.push('');
+    const gitVersion = MarkdownFormatter.sanitize(report.gitVersion).replace(/^git\s+version\s+/i, '');
     lines.push(
-      `> Generado en **${report.executionTimeMs} ms** con **Git ${MarkdownFormatter.sanitize(report.gitVersion)}** (\`${MarkdownFormatter.sanitizeCode(report.gitExecutionMode)}\`) el ${MarkdownFormatter.sanitize(report.timestamp)}.`
+      `> Generated in **${report.executionTimeMs} ms** with **Git ${gitVersion}** (\`${MarkdownFormatter.sanitizeCode(report.gitExecutionMode)}\`) on ${MarkdownFormatter.sanitize(report.timestamp)}.`
     );
     lines.push('');
 
     if (report.partial || report.skippedPRs.length > 0) {
       const skippedList =
         report.skippedPRs.length > 0
-          ? ` Omitidos: ${report.skippedPRs
+          ? ` Skipped: ${report.skippedPRs
               .map((s) => `#${s.prNumber} (${MarkdownFormatter.sanitize(s.reason)})`)
               .join(', ')}.`
           : '';
       lines.push(
-        `> ⚠️ **Reporte parcial**${report.partial ? ' (presupuesto de tiempo alcanzado)' : ''}.${skippedList}`
+        `> ⚠️ **Partial report**${report.partial ? ' (time budget reached)' : ''}.${skippedList}`
       );
       lines.push('');
     }
 
     for (const [baseRef, baseReport] of Object.entries(report.reportsByBase)) {
       const safeBaseRef = MarkdownFormatter.sanitizeCode(baseRef);
-      lines.push(`## Rama Base: \`${safeBaseRef}\``);
+      lines.push(`## Base Branch: \`${safeBaseRef}\``);
       lines.push('');
 
       // Summary badges / metrics
@@ -82,20 +83,20 @@ export class MarkdownFormatter {
       const noOp = baseReport.diagnostics.filter((d) => d.isNoOp).length;
       const stale = baseReport.diagnostics.filter((d) => d.isStale).length;
 
-      lines.push(`| Métrica | Total |`);
+      lines.push(`| Metric | Count |`);
       lines.push(`|---|---|`);
-      lines.push(`| PRs Analizados | **${total}** |`);
-      lines.push(`| ✅ Limpios con Base | **${clean}** |`);
-      lines.push(`| 💥 Conflicto con Base | **${conflicts}** |`);
-      lines.push(`| 💤 No-Op / Vacíos | **${noOp}** |`);
-      lines.push(`| ⏳ Base Desactualizada (Stale) | **${stale}** |`);
-      lines.push(`| 🚂 Lotes de Merge Trains | **${baseReport.mergeTrains.length}** |`);
+      lines.push(`| PRs Analyzed | **${total}** |`);
+      lines.push(`| ✅ Clean vs Base | **${clean}** |`);
+      lines.push(`| 💥 Base Conflicts | **${conflicts}** |`);
+      lines.push(`| 💤 No-Op / Empty | **${noOp}** |`);
+      lines.push(`| ⏳ Stale Base | **${stale}** |`);
+      lines.push(`| 🚂 Merge Train Batches | **${baseReport.mergeTrains.length}** |`);
       lines.push('');
 
       // Diagnostics Table
-      lines.push('### Diagnóstico de PRs Abiertos');
+      lines.push('### Open PR Diagnostics');
       lines.push('');
-      lines.push('| PR | Título | Autor | Estado Base | Ahead/Behind | Relaciones / Alertas |');
+      lines.push('| PR | Title | Author | Base Status | Ahead/Behind | Relationships / Alerts |');
       lines.push('|---|---|---|---|---|---|');
 
       for (const diag of baseReport.diagnostics) {
@@ -103,13 +104,14 @@ export class MarkdownFormatter {
         const title = MarkdownFormatter.sanitize(diag.title);
         const author = MarkdownFormatter.sanitize(diag.author ?? 'ghost');
 
-        let statusBadge = '❓ Desconocido';
+        let statusBadge = '❓ Unknown';
         if (diag.isNoOp) {
-          statusBadge = '💤 **No-Op** (0 cambios netos)';
+          statusBadge = '💤 **No-Op** (0 net changes)';
         } else if (diag.baseEvaluation.status === 'clean') {
-          statusBadge = '✅ Limpio';
+          statusBadge = '✅ Clean';
         } else if (diag.baseEvaluation.status === 'conflict') {
-          statusBadge = `💥 **Conflicto** (${diag.baseEvaluation.conflicts.length} archivos)`;
+          const fileCount = diag.baseEvaluation.conflicts.length;
+          statusBadge = `💥 **Conflict** (${fileCount} ${fileCount === 1 ? 'file' : 'files'})`;
         } else if (diag.baseEvaluation.status === 'timeout') {
           statusBadge = `⏱️ **Timeout** (${diag.baseEvaluation.timeoutMs} ms)`;
         } else if (diag.baseEvaluation.status === 'error') {
@@ -120,19 +122,20 @@ export class MarkdownFormatter {
 
         const alerts: string[] = [];
         if (diag.isStale) {
-          alerts.push(`⏳ *Stale (${diag.commitsBehindBase} commits atrás)*`);
+          const behind = diag.commitsBehindBase;
+          alerts.push(`⏳ *Stale (${behind} ${behind === 1 ? 'commit' : 'commits'} behind)*`);
         }
         if (diag.stackedOnPR) {
-          alerts.push(`🥞 Apilado sobre #${diag.stackedOnPR}`);
+          alerts.push(`🥞 Stacked on #${diag.stackedOnPR}`);
         }
         if (diag.identicalTreePRs.length > 0) {
-          alerts.push(`👯 Duplicado idéntico de #${diag.identicalTreePRs.join(', #')}`);
+          alerts.push(`👯 Identical duplicate of #${diag.identicalTreePRs.join(', #')}`);
         }
         if (diag.includesCommitsOfPRs.length > 0) {
-          alerts.push(`📦 Incluye commits de #${diag.includesCommitsOfPRs.join(', #')}`);
+          alerts.push(`📦 Includes commits from #${diag.includesCommitsOfPRs.join(', #')}`);
         }
         if (diag.subsumedByPRs.length > 0) {
-          alerts.push(`🔻 Subsumido por #${diag.subsumedByPRs.join(', #')}`);
+          alerts.push(`🔻 Subsumed by #${diag.subsumedByPRs.join(', #')}`);
         }
 
         const alertsStr = alerts.length > 0 ? alerts.join('<br/>') : '—';
@@ -147,11 +150,11 @@ export class MarkdownFormatter {
       );
 
       if (crossConflicts.length > 0) {
-        lines.push('### 💥 Conflictos Cruzados entre PRs Abiertos');
-        lines.push(`> Estos PRs son compatibles individualmente con \`${safeBaseRef}\`, pero si uno se aprueba, el otro entrará en conflicto.`);
+        lines.push('### 💥 Cross-Conflicts Between Open PRs');
+        lines.push(`> These PRs are individually compatible with \`${safeBaseRef}\`, but merging one will cause the other to conflict.`);
         lines.push('');
-        lines.push('| Par de PRs | Categoría | Archivos en Conflicto | Detalle |');
-        lines.push('|---|---|---|');
+        lines.push('| PR Pair | Category | Conflicting Files | Detail |');
+        lines.push('|---|---|---|---|');
 
         for (const pair of crossConflicts) {
           if (pair.status.state !== 'evaluated' || pair.status.evaluation.status !== 'conflict') continue;
@@ -170,21 +173,23 @@ export class MarkdownFormatter {
 
       // Merge Trains
       if (baseReport.mergeTrains.length > 0) {
-        lines.push('### 🚂 Candidatos para Merge Trains / CI Unificado');
-        lines.push('> Grupos independientes validados secuencialmente en memoria sin interferencia.');
+        lines.push('### 🚂 Candidate Merge Trains / Unified CI');
+        lines.push('> Independent groups verified sequentially in memory without interference.');
         lines.push('');
 
         for (let i = 0; i < baseReport.mergeTrains.length; i++) {
           const train = baseReport.mergeTrains[i];
+          const prCount = train.orderedPrNumbers.length;
+          const prLabel = prCount === 1 ? 'PR' : 'PRs';
           const prListHtml = train.orderedPrNumbers.map((n) => `<b>#${n}</b>`).join(' → ');
           const prListMd = train.orderedPrNumbers.map((n) => `**#${n}**`).join(' → ');
           lines.push(`<details>`);
-          lines.push(`<summary><b>Lote ${i + 1} (${MarkdownFormatter.sanitize(train.groupId)})</b>: ${train.orderedPrNumbers.length} PRs (${prListHtml})</summary>`);
+          lines.push(`<summary><b>Batch ${i + 1} (${MarkdownFormatter.sanitize(train.groupId)})</b>: ${prCount} ${prLabel} (${prListHtml})</summary>`);
           lines.push('');
-          lines.push(`- **Orden de Fusión:** ${prListMd}`);
-          lines.push(`- **Tree OID Resultante:** \`${MarkdownFormatter.sanitizeCode(train.combinedTreeOid)}\``);
-          lines.push(`- **Archivos Modificados:** ${train.touchedFilesCount}`);
-          lines.push(`- **Verificado por Cadena Real:** ${train.verifiedByRealCommitChain ? 'Sí ✅' : 'No ❌'}`);
+          lines.push(`- **Merge Order:** ${prListMd}`);
+          lines.push(`- **Resulting Tree OID:** \`${MarkdownFormatter.sanitizeCode(train.combinedTreeOid)}\``);
+          lines.push(`- **Modified Files:** ${train.touchedFilesCount}`);
+          lines.push(`- **Verified by Real Commit Chain:** ${train.verifiedByRealCommitChain ? 'Yes ✅' : 'No ❌'}`);
           lines.push(`</details>`);
           lines.push('');
         }

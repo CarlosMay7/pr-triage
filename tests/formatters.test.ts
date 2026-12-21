@@ -99,16 +99,24 @@ describe('Markdown and Console Formatters', () => {
 
     const md = MarkdownFormatter.formatReport(report);
     expect(md).toContain('# 🚦 PR Triage Report');
-    expect(md).toContain('PRs Analizados | **2**');
+    expect(md).toContain('**Git 2.55.0**');
+    expect(md).toContain('## Base Branch: `main`');
+    expect(md).toContain('PRs Analyzed | **2**');
+    expect(md).toContain('### Open PR Diagnostics');
     expect(md).toContain('💤 **No-Op**');
-    expect(md).toContain('💥 Conflictos Cruzados entre PRs Abiertos');
+    expect(md).toContain('💥 Cross-Conflicts Between Open PRs');
+    expect(md).toContain('| PR Pair | Category | Conflicting Files | Detail |');
+    expect(md).toContain('|---|---|---|---|');
     expect(md).toContain('#10 ⚔️ #12');
-    expect(md).toContain('Lote 1 (train-a1b2c3d4)');
+    expect(md).toContain('Batch 1 (train-a1b2c3d4)</b>: 1 PR ');
+    expect(md).toContain('**Verified by Real Commit Chain:** Yes ✅');
 
     const consoleOut = ConsoleFormatter.format(report);
     expect(consoleOut).toContain('PR TRIAGE: carlos/pr-triage');
+    expect(consoleOut).toContain('Git: 2.55.0 (native-trees-2.45+)');
     expect(consoleOut).toContain('[CLEAN]    #10');
     expect(consoleOut).toContain('[NO-OP]    #11');
+    expect(consoleOut).toContain('(2 files)');
   });
 
   it('blocks HTML tags, Markdown links/images, backtick breakouts, trailing backslashes, and malicious paths', () => {
@@ -187,8 +195,8 @@ describe('Markdown and Console Formatters', () => {
     };
 
     const md = MarkdownFormatter.formatReport(report);
-    expect(md).toContain('Reporte parcial');
-    expect(md).toContain('#99 (mega\\_pr)');
+    expect(md).toContain('Partial report');
+    expect(md).toContain('Skipped: #99 (mega\\_pr)');
     expect(md).toContain('`develop`');
     expect(md).not.toContain('`main`');
     expect(md).toContain('⏱️ **Timeout** (5000 ms)');
@@ -244,5 +252,131 @@ describe('Markdown and Console Formatters', () => {
     const opens = (md.match(/<details>/g) ?? []).length;
     const closes = (md.match(/<\/details>/g) ?? []).length;
     expect(closes).toBe(opens);
+  });
+
+  it('normalizes duplicated git version prefixes and handles singular/plural English labels', () => {
+    const report: TriageReport = {
+      repo: 'owner/repo',
+      toolVersion: '0.1.0',
+      timestamp: '2026-12-21T00:00:00Z',
+      gitVersion: 'git version 2.55.0.windows.2',
+      gitExecutionMode: 'native-trees-2.45+',
+      effectiveGitConfig: {},
+      assumedMergeMethod: 'merge',
+      executionTimeMs: 50,
+      partial: false,
+      skippedPRs: [],
+      reportsByBase: {
+        main: {
+          baseRefName: 'main',
+          baseSha: '1'.repeat(40),
+          baseTreeOid: '2'.repeat(40),
+          partial: false,
+          diagnostics: [
+            {
+              prNumber: 1,
+              title: 'Single conflict',
+              author: 'alice',
+              headRepo: 'owner/repo',
+              headRefName: 'pr-1',
+              baseRefName: 'main',
+              headSha: '3'.repeat(40),
+              baseEvaluation: {
+                status: 'conflict',
+                treeOid: '4'.repeat(40),
+                conflicts: [
+                  {
+                    paths: ['a.ts'],
+                    rawType: 'CONFLICT (content)',
+                    category: 'content',
+                    message: 'Conflict in a.ts',
+                  },
+                ],
+              },
+              isNoOp: false,
+              includesCommitsOfPRs: [],
+              subsumedByPRs: [],
+              identicalTreePRs: [],
+              commitsBehindBase: 1,
+              commitsAheadOfBase: 1,
+              isStale: true,
+            },
+            {
+              prNumber: 2,
+              title: 'Two conflicts',
+              author: 'bob',
+              headRepo: 'owner/repo',
+              headRefName: 'pr-2',
+              baseRefName: 'main',
+              headSha: '5'.repeat(40),
+              baseEvaluation: {
+                status: 'conflict',
+                treeOid: '6'.repeat(40),
+                conflicts: [
+                  {
+                    paths: ['a.ts'],
+                    rawType: 'CONFLICT (content)',
+                    category: 'content',
+                    message: 'Conflict in a.ts',
+                  },
+                  {
+                    paths: ['b.ts'],
+                    rawType: 'CONFLICT (content)',
+                    category: 'content',
+                    message: 'Conflict in b.ts',
+                  },
+                ],
+              },
+              isNoOp: false,
+              includesCommitsOfPRs: [],
+              subsumedByPRs: [],
+              identicalTreePRs: [],
+              commitsBehindBase: 3,
+              commitsAheadOfBase: 1,
+              isStale: true,
+            },
+          ],
+          pairMatrix: [],
+          mergeTrains: [
+            {
+              groupId: 'train-one',
+              baseRefName: 'main',
+              orderedPrNumbers: [10],
+              combinedTreeOid: '7'.repeat(40),
+              verifiedByRealCommitChain: false,
+              touchedFilesCount: 1,
+            },
+            {
+              groupId: 'train-two',
+              baseRefName: 'main',
+              orderedPrNumbers: [11, 12],
+              combinedTreeOid: '8'.repeat(40),
+              verifiedByRealCommitChain: true,
+              touchedFilesCount: 3,
+            },
+          ],
+        },
+      },
+    };
+
+    const md = MarkdownFormatter.formatReport(report);
+    expect(md).toContain('**Git 2.55.0.windows.2**');
+    expect(md).not.toMatch(/Git\s+git\s+version/i);
+    expect(md).toContain('💥 **Conflict** (1 file)');
+    expect(md).toContain('💥 **Conflict** (2 files)');
+    expect(md).toContain('*Stale (1 commit behind)*');
+    expect(md).toContain('*Stale (3 commits behind)*');
+    expect(md).toContain('Batch 1 (train-one)</b>: 1 PR ');
+    expect(md).toContain('Batch 2 (train-two)</b>: 2 PRs ');
+
+    const consoleOut = ConsoleFormatter.format(report);
+    expect(consoleOut).toContain('Git: 2.55.0.windows.2 (native-trees-2.45+)');
+    expect(consoleOut).not.toMatch(/Git:\s+git\s+version/i);
+    expect(consoleOut).toContain('(1 file)');
+    expect(consoleOut).toContain('(3 files)');
+
+    const upperReport: TriageReport = { ...report, gitVersion: '  GIT VERSION 2.45.4' };
+    expect(MarkdownFormatter.formatReport(upperReport)).toContain('**Git 2.45.4**');
+    expect(ConsoleFormatter.format(upperReport)).toContain('Git: 2.45.4 ');
   });
 });

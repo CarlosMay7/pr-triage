@@ -18,7 +18,8 @@ export class ConsoleFormatter {
 
     lines.push('=================================================================');
     lines.push(`🚦 PR TRIAGE: ${ConsoleFormatter.sanitize(report.repo)}`);
-    lines.push(`   Git: ${ConsoleFormatter.sanitize(report.gitVersion)} (${ConsoleFormatter.sanitize(report.gitExecutionMode)}) | Time: ${report.executionTimeMs}ms`);
+    const gitVersion = ConsoleFormatter.sanitize(report.gitVersion).replace(/^git\s+version\s+/i, '');
+    lines.push(`   Git: ${gitVersion} (${ConsoleFormatter.sanitize(report.gitExecutionMode)}) | Time: ${report.executionTimeMs}ms`);
     lines.push('=================================================================');
     lines.push('');
 
@@ -84,7 +85,8 @@ export class ConsoleFormatter {
       if (baseReport.mergeTrains.length > 0) {
         lines.push('  🚂 Candidate Merge Trains:');
         for (const train of baseReport.mergeTrains) {
-          lines.push(`     [${ConsoleFormatter.sanitize(train.groupId)}] PRs: ${train.orderedPrNumbers.join(' -> ')} (${train.touchedFilesCount} files)`);
+          const fileLabel = train.touchedFilesCount === 1 ? 'file' : 'files';
+          lines.push(`     [${ConsoleFormatter.sanitize(train.groupId)}] PRs: ${train.orderedPrNumbers.join(' -> ')} (${train.touchedFilesCount} ${fileLabel})`);
         }
         lines.push('');
       }

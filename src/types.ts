@@ -15,9 +15,9 @@ export type ConflictCategory =
   | 'unknown';
 
 export interface ConflictDetail {
-  /** Rutas involucradas (1 a 3 rutas en renombres o file location) */
+  /** Involved paths (1 to 3 paths for renames or file location conflicts) */
   paths: string[];
-  /** Cadena cruda emitida por merge-ort, ej. 'CONFLICT (file location)' */
+  /** Raw string emitted by merge-ort, e.g. 'CONFLICT (file location)' */
   rawType: string;
   category: ConflictCategory;
   message: string;
@@ -44,9 +44,9 @@ export type PairEvaluationStatus =
 export interface PullRequestRef {
   number: number;
   title: string;
-  /** Null si el usuario fue eliminado de GitHub (@ghost) */
+  /** Null if the user was deleted from GitHub (@ghost) */
   author: string | null;
-  /** 'owner/repo' del origen para desambiguar ramas entre forks */
+  /** Source 'owner/repo' to disambiguate branch names across forks */
   headRepo: string;
   headRefName: string;
   headSha: string;
@@ -60,7 +60,7 @@ export interface PullRequestRef {
 
 export interface PRPathProfile {
   prNumber: number;
-  /** Arreglos JSON-serializables (en lugar de Set) */
+  /** JSON-serializable arrays (instead of Set) */
   modifiedFiles: string[];
   parentDirs: string[];
   vanishedDirs: string[];
@@ -92,7 +92,7 @@ export interface PairRecord {
 }
 
 export interface MergeTrainCandidate {
-  /** Hash determinista de orderedPrNumbers (ej. 'train-a1b2c3d4') */
+  /** Deterministic hash of orderedPrNumbers (e.g. 'train-a1b2c3d4') */
   groupId: string;
   baseRefName: string;
   orderedPrNumbers: number[];
@@ -108,6 +108,7 @@ export interface BaseBranchReport {
   diagnostics: PRDiagnostics[];
   pairMatrix: PairRecord[];
   mergeTrains: MergeTrainCandidate[];
+  partial?: boolean;
 }
 
 export interface TriageReport {

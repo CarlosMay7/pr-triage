@@ -290,7 +290,7 @@ export class TriageAnalyzer {
     }
 
     // -------------------------------------------------------------
-    // Relaciones entre PRs: Stacked, Ancestry Includes, Identical Trees
+    // PR relationships: Stacked, Ancestry Includes, Identical Trees
     // (RFC §5.1 precedence)
     // -------------------------------------------------------------
     for (const pr of prs) {
