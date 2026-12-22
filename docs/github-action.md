@@ -85,10 +85,52 @@ permissions:
           comment-pr-number: '42'
 ```
 
+## Merge Queue Pre-Check (`mode: check-queue`)
+
+Run a fast read-only check on every PR targeting a Merge Queue-enabled branch (e.g. `Dev`) before enqueueing it:
+
+```yaml
+name: Merge Queue Pre-Check (Dev)
+
+on:
+  pull_request:
+    branches: [Dev]
+
+permissions:
+  contents: read
+  pull-requests: read # use write only if post-comment: 'true'
+
+concurrency:
+  group: pr-triage-mq-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-queue:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: Dev
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Pre-check against Dev Merge Queue
+        uses: CarlosMay7/pr-triage@v0.1.0
+        with:
+          mode: check-queue
+          base-branches: Dev
+          pr-number: ${{ github.event.pull_request.number }}
+          fail-on-blocked: 'true'
+          write-summary: 'true'
+```
+
 ## Inputs
 
 | Input | Required | Default | Description |
 |---|---|---|---|
+| `mode` | No | `'analyze'` | Execution mode: `'analyze'` or `'check-queue'`. |
+| `pr-number` | Conditional | `''` | Candidate PR number (required when `mode` is `'check-queue'`). |
+| `fail-on-blocked` | No | `'true'` | In `check-queue` mode, fail the step (exit 1) when blocked. |
 | `token` | No | `${{ github.token }}` | GitHub token for GraphQL metadata and optional comments. |
 | `repository` | No | `${{ github.repository }}` | Repository slug in `owner/repo` format. |
 | `base-branches` | No | `''` | Optional comma-separated list of base branch names. |
@@ -110,4 +152,5 @@ permissions:
 | `base-conflicts` | Number of PRs conflicting directly with their base branch. |
 | `cross-conflicts` | Number of PR pairs with cross-PR conflicts. |
 | `merge-trains` | Number of candidate merge trains computed. |
-| `report-path` | Filesystem path to the serialized JSON `TriageReport`. |
+| `report-path` | Filesystem path to the serialized JSON report. |
+| `can-enqueue` | In `check-queue` mode, `'true'` if the candidate PR can cleanly enter the Merge Queue, else `'false'`. |

@@ -8,13 +8,24 @@ import {
   GITHUB_STEP_SUMMARY_MAX_BYTES,
   MarkdownFormatter,
 } from '../formatters/markdown.js';
+import {
+  checkAgainstMergeQueue,
+  formatMergeQueueMarkdown,
+  type CheckMergeQueueOptions,
+  type MergeQueueCheckReport,
+} from '../merge-queue.js';
 import { runTriage, type RunTriageOptions } from '../triage.js';
 import type { TriageReport } from '../types.js';
 
 export const STICKY_COMMENT_MARKER = '<!-- pr-triage-report -->';
 export const DEFAULT_GITHUB_API_URL = 'https://api.github.com';
 
+export type ActionMode = 'analyze' | 'check-queue';
+
 export interface ActionInputs {
+  mode: ActionMode;
+  prNumber?: number;
+  failOnBlocked: boolean;
   token: string;
   owner: string;
   repo: string;
@@ -54,10 +65,15 @@ export interface RunActionOptions {
   apiBaseUrl?: string;
   outputDir?: string;
   triageRunner?: (options: RunTriageOptions) => Promise<TriageReport>;
+  mergeQueueRunner?: (options: CheckMergeQueueOptions) => Promise<MergeQueueCheckReport>;
 }
 
 export interface ActionResult {
-  report: TriageReport;
+  mode?: ActionMode;
+  report?: TriageReport;
+  mergeQueueReport?: MergeQueueCheckReport;
+  canEnqueue?: boolean;
+  shouldFail?: boolean;
   reportPath: string;
   metrics: ReportMetrics;
   summaryWritten: boolean;
@@ -130,18 +146,44 @@ function parseRepositorySlug(raw: string | undefined): { owner: string; repo: st
 }
 
 export function parseActionInputs(env: NodeJS.ProcessEnv = process.env): ActionInputs {
+  const rawMode = (env.INPUT_MODE?.trim() || 'analyze').toLowerCase();
+  if (rawMode !== 'analyze' && rawMode !== 'check-queue') {
+    throw new Error(`Invalid input "mode": "${env.INPUT_MODE}" (expected "analyze" or "check-queue")`);
+  }
+  const mode: ActionMode = rawMode;
+
   const token = (env.INPUT_TOKEN || env.GITHUB_TOKEN || env.GH_TOKEN || '').trim();
   if (!token) {
     throw new Error('Missing GitHub token. Provide the "token" input or set GITHUB_TOKEN.');
   }
 
   const { owner, repo } = parseRepositorySlug(env.INPUT_REPOSITORY || env.GITHUB_REPOSITORY);
+  const baseRefs = parseListInput(env.INPUT_BASE_BRANCHES);
   const postComment = parseBooleanInput('post-comment', env.INPUT_POST_COMMENT, false);
+  const failOnBlocked = parseBooleanInput('fail-on-blocked', env.INPUT_FAIL_ON_BLOCKED, true);
+
+  let prNumber: number | undefined;
+  const rawCandidatePr = env.INPUT_PR_NUMBER?.trim();
+  if (rawCandidatePr) {
+    prNumber = parseIntegerInput('pr-number', rawCandidatePr, 0, 1);
+  }
+  if (mode === 'check-queue') {
+    if (prNumber === undefined) {
+      throw new Error('Input "pr-number" is required when "mode" is set to "check-queue".');
+    }
+    if (baseRefs.length > 1) {
+      throw new Error(
+        'Only a single branch may be specified in "base-branches" when "mode" is "check-queue".'
+      );
+    }
+  }
 
   let commentPrNumber: number | undefined;
   const rawPrNumber = env.INPUT_COMMENT_PR_NUMBER?.trim();
   if (rawPrNumber) {
     commentPrNumber = parseIntegerInput('comment-pr-number', rawPrNumber, 0, 1);
+  } else if (mode === 'check-queue' && postComment && prNumber !== undefined) {
+    commentPrNumber = prNumber;
   }
   if (postComment && commentPrNumber === undefined) {
     throw new Error(
@@ -152,10 +194,13 @@ export function parseActionInputs(env: NodeJS.ProcessEnv = process.env): ActionI
   const rawWorkingDir = env.INPUT_WORKING_DIRECTORY?.trim() || '.';
 
   return {
+    mode,
+    prNumber,
+    failOnBlocked,
     token,
     owner,
     repo,
-    baseRefs: parseListInput(env.INPUT_BASE_BRANCHES),
+    baseRefs,
     staleThreshold: parseIntegerInput('stale-threshold', env.INPUT_STALE_THRESHOLD, 10, 0),
     maxFilesPerPR: parseIntegerInput('max-files-per-pr', env.INPUT_MAX_FILES_PER_PR, 500, 1),
     timeBudgetMs: parseIntegerInput('time-budget-ms', env.INPUT_TIME_BUDGET_MS, 60_000, 1),
@@ -245,17 +290,11 @@ export function truncateToUtf8Bytes(content: string, maxBytes: number): string {
   return Buffer.byteLength(result, 'utf8') <= maxBytes ? result : sliceToUtf8Bytes(result, maxBytes);
 }
 
-/**
- * Formats a Markdown report as a sticky PR comment containing `STICKY_COMMENT_MARKER`
- * and strictly capped at `maxLength` characters (defaults to 65,536).
- */
-export function formatStickyComment(
-  report: TriageReport,
+export function formatStickyMarkdown(
+  body: string,
   maxLength: number = GITHUB_COMMENT_MAX_LENGTH
 ): string {
   const prefix = `${STICKY_COMMENT_MARKER}\n`;
-  const bodyBudget = Math.max(0, maxLength - prefix.length);
-  const body = MarkdownFormatter.formatReport(report, { maxLength: bodyBudget });
   const combined = `${prefix}${body}`;
 
   if (combined.length <= maxLength) {
@@ -272,6 +311,20 @@ export function formatStickyComment(
     );
   }
   return `${prefix}${kept}${closing}${notice}`.slice(0, maxLength);
+}
+
+/**
+ * Formats a Markdown report as a sticky PR comment containing `STICKY_COMMENT_MARKER`
+ * and strictly capped at `maxLength` characters (defaults to 65,536).
+ */
+export function formatStickyComment(
+  report: TriageReport,
+  maxLength: number = GITHUB_COMMENT_MAX_LENGTH
+): string {
+  const prefix = `${STICKY_COMMENT_MARKER}\n`;
+  const bodyBudget = Math.max(0, maxLength - prefix.length);
+  const body = MarkdownFormatter.formatReport(report, { maxLength: bodyBudget });
+  return formatStickyMarkdown(body, maxLength);
 }
 
 interface GitHubIssueComment {
@@ -409,8 +462,89 @@ export async function runAction(options: RunActionOptions = {}): Promise<ActionR
   const inputs = parseActionInputs(env);
   const apiBaseUrl = options.apiBaseUrl ?? env.GITHUB_API_URL ?? DEFAULT_GITHUB_API_URL;
   const triageRunner = options.triageRunner ?? runTriage;
+  const mergeQueueRunner = options.mergeQueueRunner ?? checkAgainstMergeQueue;
 
   try {
+    if (inputs.mode === 'check-queue') {
+      const mqReport = await mergeQueueRunner({
+        owner: inputs.owner,
+        repo: inputs.repo,
+        token: inputs.token,
+        prNumber: inputs.prNumber!,
+        baseRef: inputs.baseRefs[0],
+        repoDir: inputs.workingDirectory,
+        timeBudgetMs: inputs.timeBudgetMs,
+        ciMode: true,
+        fetch: options.fetch,
+      });
+
+      const reportDir = fs.mkdtempSync(
+        path.join(options.outputDir ?? os.tmpdir(), 'pr-triage-report-')
+      );
+      const reportPath = path.join(reportDir, 'report.json');
+      fs.writeFileSync(reportPath, `${JSON.stringify(mqReport, null, 2)}\n`, 'utf8');
+
+      const baseConflicts = mqReport.candidateBaseEvaluation.status === 'conflict' ? 1 : 0;
+      const crossConflicts = mqReport.pairwiseChecks.filter(
+        (c) => c.evaluation.status === 'conflict'
+      ).length;
+      const metrics: ReportMetrics = {
+        partial: false,
+        totalPrs: 1 + mqReport.queueEntries.length,
+        baseConflicts,
+        crossConflicts,
+        mergeTrains: 0,
+      };
+
+      const rawMarkdown = formatMergeQueueMarkdown(mqReport);
+
+      let summaryWritten = false;
+      const summaryPath = env.GITHUB_STEP_SUMMARY?.trim();
+      if (inputs.writeSummary && summaryPath) {
+        const safeSummary = truncateToUtf8Bytes(rawMarkdown, GITHUB_STEP_SUMMARY_MAX_BYTES - 1);
+        fs.appendFileSync(summaryPath, `${safeSummary}\n`, 'utf8');
+        summaryWritten = true;
+      }
+
+      let commentAction: 'created' | 'updated' | undefined;
+      if (inputs.postComment && inputs.commentPrNumber !== undefined) {
+        const commentBody = formatStickyMarkdown(rawMarkdown, GITHUB_COMMENT_MAX_LENGTH);
+        commentAction = await upsertStickyComment({
+          owner: inputs.owner,
+          repo: inputs.repo,
+          prNumber: inputs.commentPrNumber,
+          token: inputs.token,
+          body: commentBody,
+          apiBaseUrl,
+          fetch: options.fetch,
+        });
+      }
+
+      const outputPath = env.GITHUB_OUTPUT?.trim();
+      if (outputPath) {
+        writeGitHubOutputs(outputPath, {
+          partial: 'false',
+          'total-prs': String(metrics.totalPrs),
+          'base-conflicts': String(metrics.baseConflicts),
+          'cross-conflicts': String(metrics.crossConflicts),
+          'merge-trains': '0',
+          'report-path': reportPath,
+          'can-enqueue': String(mqReport.canEnqueue),
+        });
+      }
+
+      return {
+        mode: 'check-queue',
+        mergeQueueReport: mqReport,
+        canEnqueue: mqReport.canEnqueue,
+        shouldFail: !mqReport.canEnqueue && inputs.failOnBlocked,
+        reportPath,
+        metrics,
+        summaryWritten,
+        commentAction,
+      };
+    }
+
     const report = await triageRunner({
       owner: inputs.owner,
       repo: inputs.repo,
@@ -467,10 +601,12 @@ export async function runAction(options: RunActionOptions = {}): Promise<ActionR
         'cross-conflicts': String(metrics.crossConflicts),
         'merge-trains': String(metrics.mergeTrains),
         'report-path': reportPath,
+        'can-enqueue': '',
       });
     }
 
     return {
+      mode: 'analyze',
       report,
       reportPath,
       metrics,
@@ -494,12 +630,18 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
-  runAction().catch((err: unknown) => {
-    let message = err instanceof Error ? err.message : String(err);
-    for (const secret of [process.env.INPUT_TOKEN, process.env.GITHUB_TOKEN, process.env.GH_TOKEN]) {
-      message = redactSecret(message, secret);
-    }
-    process.stderr.write(`Error: ${message}\n`);
-    process.exitCode = 1;
-  });
+  runAction()
+    .then((result) => {
+      if (result.shouldFail) {
+        process.exitCode = 1;
+      }
+    })
+    .catch((err: unknown) => {
+      let message = err instanceof Error ? err.message : String(err);
+      for (const secret of [process.env.INPUT_TOKEN, process.env.GITHUB_TOKEN, process.env.GH_TOKEN]) {
+        message = redactSecret(message, secret);
+      }
+      process.stderr.write(`Error: ${message}\n`);
+      process.exitCode = 1;
+    });
 }

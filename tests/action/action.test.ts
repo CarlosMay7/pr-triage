@@ -140,6 +140,9 @@ describe('GitHub Action runner', () => {
         GITHUB_REPOSITORY: 'org/repo',
       });
       expect(inputs).toEqual({
+        mode: 'analyze',
+        prNumber: undefined,
+        failOnBlocked: true,
         token: 'ghs_default',
         owner: 'org',
         repo: 'repo',
@@ -394,6 +397,144 @@ describe('GitHub Action runner', () => {
           },
         })
       ).rejects.toThrow('GraphQL exploded with ***');
+    });
+
+    it('supports mode=check-queue with sticky comment, summary, outputs, and fail-on-blocked', async () => {
+      const summaryFile = path.join(tmpDir, 'mq-summary.md');
+      const outputFile = path.join(tmpDir, 'mq-output.txt');
+      fs.writeFileSync(summaryFile, '', 'utf8');
+      fs.writeFileSync(outputFile, '', 'utf8');
+
+      const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'GET') {
+          return jsonResponse([]);
+        }
+        return jsonResponse({ id: 777 }, 201, 'Created');
+      }) as unknown as typeof globalThis.fetch;
+
+      const mergeQueueRunner = vi.fn(async () => ({
+        repo: 'org/repo',
+        branch: 'Dev',
+        baseSha: '1'.repeat(40),
+        baseTreeOid: '2'.repeat(40),
+        gitVersion: 'git version 2.45.0',
+        gitExecutionMode: 'native-trees-2.45+' as const,
+        executionTimeMs: 95,
+        queueEnabled: true,
+        candidate: {
+          number: 42,
+          title: 'Add billing endpoint',
+          author: 'dev',
+          headRepo: 'org/repo',
+          headRefName: 'feat/billing',
+          headSha: '3'.repeat(40),
+          baseRefName: 'Dev',
+          baseSha: '1'.repeat(40),
+          draft: false,
+          updatedAt: '2026-12-21T00:00:00Z',
+        },
+        candidateBaseEvaluation: { status: 'clean' as const, treeOid: '4'.repeat(40) },
+        candidateIsNoOp: false,
+        alreadyInQueue: false,
+        queueEntries: [
+          {
+            position: 1,
+            state: 'QUEUED',
+            prNumber: 40,
+            title: 'Refactor auth',
+            headSha: '5'.repeat(40),
+            baseEvaluation: { status: 'clean' as const, treeOid: '6'.repeat(40) },
+          },
+        ],
+        pairwiseChecks: [
+          {
+            queuePrNumber: 40,
+            position: 1,
+            evaluation: {
+              status: 'conflict' as const,
+              treeOid: '7'.repeat(40),
+              conflicts: [
+                {
+                  paths: ['src/auth.ts'],
+                  rawType: 'CONFLICT (content)',
+                  category: 'content' as const,
+                  message: 'Merge conflict in src/auth.ts',
+                },
+              ],
+            },
+          },
+        ],
+        cumulativeQueueEvaluation: {
+          status: 'conflict' as const,
+          treeOid: '7'.repeat(40),
+          conflicts: [
+            {
+              paths: ['src/auth.ts'],
+              rawType: 'CONFLICT (content)',
+              category: 'content' as const,
+              message: 'Merge conflict in src/auth.ts',
+            },
+          ],
+        },
+        canEnqueue: false,
+        blockingReasons: ['Conflicts with queued PR #40 (position 1) in src/auth.ts'],
+      }));
+
+      const result = await runAction({
+        env: {
+          INPUT_MODE: 'check-queue',
+          INPUT_PR_NUMBER: '42',
+          INPUT_BASE_BRANCHES: 'Dev',
+          INPUT_TOKEN: 'ghs_mq_token',
+          INPUT_REPOSITORY: 'org/repo',
+          INPUT_WRITE_SUMMARY: 'true',
+          INPUT_POST_COMMENT: 'true',
+          INPUT_FAIL_ON_BLOCKED: 'true',
+          GITHUB_STEP_SUMMARY: summaryFile,
+          GITHUB_OUTPUT: outputFile,
+        },
+        outputDir: tmpDir,
+        fetch: mockFetch,
+        mergeQueueRunner,
+      });
+
+      expect(mergeQueueRunner).toHaveBeenCalledWith(
+        expect.objectContaining({ prNumber: 42, baseRef: 'Dev', ciMode: true })
+      );
+      expect(result.mode).toBe('check-queue');
+      expect(result.canEnqueue).toBe(false);
+      expect(result.shouldFail).toBe(true);
+      expect(result.summaryWritten).toBe(true);
+      expect(result.commentAction).toBe('created');
+
+      const summaryText = fs.readFileSync(summaryFile, 'utf8');
+      expect(summaryText).toContain('Merge Queue Pre-Check: PR #42');
+      expect(summaryText).toContain('Blocked');
+      expect(summaryText).toContain('`src/auth.ts`');
+
+      const outputsText = fs.readFileSync(outputFile, 'utf8');
+      expect(outputsText).toContain('can-enqueue<<');
+      expect(outputsText).toContain('\nfalse\n');
+    });
+
+    it('validates check-queue required inputs', () => {
+      expect(() =>
+        parseActionInputs({
+          INPUT_MODE: 'check-queue',
+          INPUT_TOKEN: 'tok',
+          INPUT_REPOSITORY: 'org/repo',
+        })
+      ).toThrow(/pr-number/);
+
+      expect(() =>
+        parseActionInputs({
+          INPUT_MODE: 'check-queue',
+          INPUT_PR_NUMBER: '42',
+          INPUT_BASE_BRANCHES: 'main,Dev',
+          INPUT_TOKEN: 'tok',
+          INPUT_REPOSITORY: 'org/repo',
+        })
+      ).toThrow(/Only a single branch/);
     });
   });
 });

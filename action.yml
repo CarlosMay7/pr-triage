@@ -7,6 +7,18 @@ branding:
   color: 'blue'
 
 inputs:
+  mode:
+    description: 'Execution mode: "analyze" (full open PR queue) or "check-queue" (pre-check a single PR against active Merge Queue).'
+    required: false
+    default: 'analyze'
+  pr-number:
+    description: 'Candidate PR number to check against the Merge Queue (required when mode is "check-queue").'
+    required: false
+    default: ''
+  fail-on-blocked:
+    description: 'In check-queue mode, exit with code 1 when the PR conflicts with base or queued PRs.'
+    required: false
+    default: 'true'
   token:
     description: 'GitHub token with contents:read and pull-requests:read (add pull-requests:write only if post-comment is true).'
     required: false
@@ -69,8 +81,11 @@ outputs:
     description: 'Total number of candidate merge trains computed.'
     value: ${{ steps.triage.outputs.merge-trains }}
   report-path:
-    description: 'Path to the generated JSON TriageReport file.'
+    description: 'Path to the generated JSON report file.'
     value: ${{ steps.triage.outputs.report-path }}
+  can-enqueue:
+    description: 'In check-queue mode, whether the candidate PR can cleanly enter the Merge Queue (true or false).'
+    value: ${{ steps.triage.outputs.can-enqueue }}
 
 runs:
   using: 'composite'
@@ -96,6 +111,9 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_FAIL_ON_BLOCKED: ${{ inputs.fail-on-blocked }}
         INPUT_TOKEN: ${{ inputs.token }}
         INPUT_REPOSITORY: ${{ inputs.repository }}
         INPUT_BASE_BRANCHES: ${{ inputs.base-branches }}
