@@ -16,6 +16,7 @@ GitHub only checks each pull request against its base branch. `pr-triage` also m
 $ pr-triage analyze
   [CLEAN]    #1 "Add coupons" by @ana
   [CLEAN]    #2 "Add gift cards" by @dev
+  [CLEAN]    #3 "Update zod" by @renovate
   [CONFLICT] #4 "Change the timeout" by @dev [stale(-12)]
              config.ts
   [NO-OP]    #5 "Already merged" by @dev
@@ -24,7 +25,7 @@ $ pr-triage analyze
      #1 vs #2 -> app.ts
 
   🚂 Candidate Merge Trains:
-     1. #1 -> #3 -> #7 (4 files)
+     1. #1 -> #3 (2 files)
      2. #2 (2 files)
 ```
 
@@ -50,7 +51,7 @@ npx --allow-git=root github:CarlosMay7/pr-triage check-queue --pr 42
 | `--remote upstream` | `origin` is your fork, and the pull requests are in another repository. |
 | `--base main` | You only want the pull requests of one base branch. |
 | `--ignore-hot-files "*-lock.json"` | There are too many conflicts in lockfiles. They are listed apart. |
-| `--time-budget 300000` | The report says that it is partial. The default is one minute. |
+| `--time-budget 300000` | The report is partial for lack of time. The default is one minute. |
 | `--format markdown`, `--format json` | You want to share the report ([sample](./tests/snapshots/analyze.md)) or to process it. |
 
 ## GitHub Action
@@ -83,7 +84,7 @@ It writes the report to the summary of the job. See the [complete workflows](./d
 ## Limits
 
 - It finds merge conflicts, not logic errors: two pull requests can merge cleanly and still break the tests.
-- The answer is valid for that moment. Run it again when the branch or the queue change.
+- The answer is only valid for the moment when you ask. Run it again when the branch or the queue changes.
 - With rebase, it does not check that the commits of each pull request can be replayed one by one. GitHub shows that in the pull request.
 - `merge=union` and the custom merge drivers of `.gitattributes` are ignored, because [GitHub ignores them too](https://github.com/orgs/community/discussions/9288).
 

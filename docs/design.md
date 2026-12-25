@@ -27,7 +27,7 @@ The order can matter too. If `main` has already copied a file to another directo
 
 ### Never touch the clone
 
-Git writes to a temporary directory (`GIT_OBJECT_DIRECTORY`) and reads the objects of the clone from it (`GIT_ALTERNATE_OBJECT_DIRECTORIES`). The pull requests are fetched by commit, without creating any reference. A reference in the clone to an object of the temporary directory would break `git fetch` and `git gc` as soon as that directory is deleted.
+Git writes to a temporary directory (`GIT_OBJECT_DIRECTORY`) and only reads the objects of the clone (`GIT_ALTERNATE_OBJECT_DIRECTORIES`). The pull requests are fetched by commit, without creating any reference. A reference in the clone to an object of the temporary directory would break `git fetch` and `git gc` as soon as that directory is deleted.
 
 The base branch is read from the remote too. The local one can be behind, and then every answer would be about a branch that no longer exists.
 
@@ -43,6 +43,7 @@ With 100 pull requests there are 4,950 pairs, and most of them have nothing in c
 - one needs a directory where the other has a file;
 - one empties a directory where the other has files: for Git the directory was renamed, and it moves the files of the other one;
 - they share commits that are not in the base: Git compares them from those commits, and not from the base;
+- one of the branches and the base were merged into each other, so Git has several commits to compare from;
 - or one of them touches something that the base branch has deleted or moved since the branch was created. Git looks for the new name of that file among all the new files, so any other pull request can change the result.
 
 This discards from 60% to 95% of the pairs in the repositories that we have tried.
@@ -55,7 +56,7 @@ Being compatible in pairs is not enough. If #1 moves `old/a.ts` to `new/`, #2 mo
 
 A conflict that is missing from the report is worse than an error. What could not be evaluated is always listed, the report is marked as partial, and `check-queue` answers *unknown* with exit code 2.
 
-`src/core/batch-merge.ts` runs several merges in each `git merge-tree --stdin` process. When one of them crashes or hangs, it repeats that batch one merge at a time to find which one was, and the others are not affected. The time limit is shared by all the phases, so one slow pull request cannot use it all.
+`src/core/batch-merge.ts` runs several merges in each `git merge-tree --stdin` process. When one of them crashes or hangs, it repeats that batch one merge at a time to find which one it was, and the others are not affected. The time limit is shared by all the phases, so one slow pull request cannot use it all.
 
 ## Git versions
 
