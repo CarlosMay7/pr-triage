@@ -1,9 +1,10 @@
 {
   "name": "@carlosmay7/pr-triage",
   "version": "0.1.0",
-  "description": "CLI and GitHub Action to triage open PR queues using Git object-level merge-ort analysis",
+  "description": "Finds the conflicts between open pull requests, and checks that a pull request will still merge after the merge queue",
   "type": "module",
-  "main": "./dist/index.js",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
     "pr-triage": "./dist/cli/index.js"
   },
@@ -38,10 +39,12 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node -e \"fs.rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run build && npm test"
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "devDependencies": {
     "@octokit/graphql-schema": "^16.0.0",
