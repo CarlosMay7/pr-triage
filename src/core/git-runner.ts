@@ -1,24 +1,21 @@
 import { spawn } from 'node:child_process';
-import { GitSandbox } from './git-sandbox.js';
+import { clampTimer, GitTimeoutError } from './budget.js';
+import type { GitSandbox } from './git-sandbox.js';
 
-export type GitExecutionMode = 'native-trees-2.45+' | 'commit-tree-fallback-2.40+';
+const OID_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
-const OID_HEX_REGEX = /^[0-9a-f]{40,64}$/i;
-
+/**
+ * Fixed identity and date, so that the same merge always gets the same commit. The date is in the future because
+ * Git looks for the merge base from the newest commit to the oldest: with an old one it would visit all the history.
+ */
 const SYNTHETIC_COMMIT_ENV: NodeJS.ProcessEnv = {
   GIT_AUTHOR_NAME: 'pr-triage',
   GIT_AUTHOR_EMAIL: 'pr-triage@local',
+  GIT_AUTHOR_DATE: '2099-01-01T00:00:00Z',
   GIT_COMMITTER_NAME: 'pr-triage',
   GIT_COMMITTER_EMAIL: 'pr-triage@local',
+  GIT_COMMITTER_DATE: '2099-01-01T00:00:00Z',
 };
-
-export interface GitVersionInfo {
-  raw: string;
-  major: number;
-  minor: number;
-  patch: number;
-  mode: GitExecutionMode;
-}
 
 export interface GitExecResult {
   stdout: string;
@@ -26,147 +23,102 @@ export interface GitExecResult {
   exitCode: number;
 }
 
+export interface GitExecOptions {
+  timeout?: number;
+  /** Writes to the user's clone instead of the sandbox. Only to complete a shallow clone. */
+  inUserClone?: boolean;
+  stdin?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function assertOid(oid: string, what: string): void {
+  if (!OID_REGEX.test(oid)) throw new Error(`Invalid ${what}: "${oid}"`);
+}
+
 export class GitRunner {
-  private sandbox?: GitSandbox;
-  private readonly cwd: string;
+  constructor(private readonly sandbox: GitSandbox) {}
 
-  constructor(cwd: string, sandbox?: GitSandbox) {
-    this.cwd = cwd;
-    this.sandbox = sandbox;
-  }
-
-  public setSandbox(sandbox: GitSandbox): void {
-    this.sandbox = sandbox;
-  }
-
-  /**
-   * Parse git version string and determine execution mode.
-   * Format usually: "git version 2.45.1.windows.1" or "git version 2.43.0"
-   */
-  public async getVersion(): Promise<GitVersionInfo> {
-    const { stdout } = await this.exec(['--version'], { useSandbox: false });
-    const match = stdout.match(/git\s+version\s+(\d+)\.(\d+)(?:\.(\d+))?/i);
+  /** Returns `git --version` and rejects versions without a usable `merge-tree --stdin`. */
+  public async getVersion(): Promise<string> {
+    const version = (await this.read(['--version'])).trim();
+    const match = /git\s+version\s+(\d+)\.(\d+)/i.exec(version);
     if (!match) {
-      throw new Error(`Unable to parse git version from: "${stdout.trim()}"`);
+      throw new Error(`Unable to parse git version from: "${version}"`);
     }
-
-    const major = parseInt(match[1], 10);
-    const minor = parseInt(match[2], 10);
-    const patch = match[3] ? parseInt(match[3], 10) : 0;
-
-    if (major < 2 || (major === 2 && minor < 40)) {
-      throw new Error(
-        `Git version ${major}.${minor}.${patch} is not supported. pr-triage requires Git >= 2.40. Please update Git.`
-      );
+    const [major, minor] = [Number(match[1]), Number(match[2])];
+    if (major < 2 || (major === 2 && minor < 39)) {
+      throw new Error(`Git ${major}.${minor} is not supported: pr-triage needs Git 2.39 or later`);
     }
-
-    const isNativeTrees = major > 2 || (major === 2 && minor >= 45);
-
-    return {
-      raw: stdout.trim(),
-      major,
-      minor,
-      patch,
-      mode: isNativeTrees ? 'native-trees-2.45+' : 'commit-tree-fallback-2.40+',
-    };
+    return version;
   }
 
-  /**
-   * Executes a git command with options and sandbox environment.
-   */
-  public async exec(
-    args: string[],
-    options?: {
-      timeout?: number;
-      useSandbox?: boolean;
-      useDefaultArgs?: boolean;
-      stdin?: string | Buffer;
-      env?: NodeJS.ProcessEnv;
-    }
-  ): Promise<GitExecResult> {
-    const useSandbox = options?.useSandbox ?? true;
-    const useDefaultArgs = options?.useDefaultArgs ?? true;
+  /** The output of a command that has to work. */
+  public async read(args: string[], options?: GitExecOptions): Promise<string> {
+    const res = await this.exec(args, options);
+    if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+    return res.stdout;
+  }
 
-    const baseEnv = useSandbox && this.sandbox ? this.sandbox.getEnv() : process.env;
-    const env = options?.env ? { ...baseEnv, ...options.env } : baseEnv;
-    const defaultArgs = useDefaultArgs && this.sandbox ? this.sandbox.getDefaultArgs() : [];
-    const finalArgs = [...defaultArgs, ...args];
+  public exec(args: string[], options: GitExecOptions = {}): Promise<GitExecResult> {
+    const { timeout, inUserClone = false, stdin = '' } = options;
 
     return new Promise((resolve, reject) => {
-      const child = spawn('git', finalArgs, {
-        cwd: this.cwd,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+      const child = spawn('git', args, {
+        cwd: this.sandbox.repoDir,
+        env: { ...(inUserClone ? process.env : this.sandbox.getEnv()), ...options.env },
+        // Stopping git while it writes to the clone would leave its lock files there
+        signal: inUserClone ? undefined : this.sandbox.signal,
+        killSignal: 'SIGKILL',
       });
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
 
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
+      const timer =
+        timeout === undefined
+          ? undefined
+          : setTimeout(() => {
+              child.kill('SIGKILL');
+              // A helper started by git (ssh, a credential prompt) may still hold the pipes open
+              child.stdout.destroy();
+              child.stderr.destroy();
+              reject(new GitTimeoutError(`git ${args[0]} timed out after ${Math.round(timeout)} ms`));
+            }, clampTimer(timeout));
 
-      let timeoutTimer: NodeJS.Timeout | undefined;
-      if (options?.timeout && options.timeout > 0) {
-        timeoutTimer = setTimeout(() => {
-          child.kill('SIGKILL');
-          reject(new Error(`Git command timed out after ${options.timeout}ms: git ${finalArgs.join(' ')}`));
-        }, options.timeout);
-      }
-
-      if (options?.stdin !== undefined) {
-        child.stdin.write(options.stdin);
-        child.stdin.end();
-      } else {
-        child.stdin.end();
-      }
-
-      child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-
+      child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
+      child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
       child.on('error', (err) => {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        clearTimeout(timer);
         reject(err);
       });
-
-      child.on('close', (code) => {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        const errText = Buffer.concat(stderr).toString('utf8');
         resolve({
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-          exitCode: code ?? 0,
+          stdout: Buffer.concat(stdout).toString('utf8'),
+          stderr: signal ? `${errText}\ngit was killed by ${signal}`.trim() : errText,
+          // `code` is null when a signal ended the process (for example, out of memory)
+          exitCode: code ?? 128,
         });
       });
+
+      child.stdin.on('error', () => {
+        // git exited before reading its input: 'close' reports why
+      });
+      child.stdin.end(stdin);
     });
   }
 
-  /**
-   * Creates a synthetic commit object for the given tree OID and parent commit OIDs
-   * inside the active sandbox object store without touching refs or user config.
-   */
+  /** Creates a commit in the sandbox without touching refs or the user's configuration. */
   public async commitTree(
     treeOid: string,
     parents: string[],
-    message = 'triage-proj',
+    message: string,
     timeout?: number
   ): Promise<string> {
-    if (!OID_HEX_REGEX.test(treeOid)) {
-      throw new Error(`Invalid tree OID for commit-tree: "${treeOid}"`);
-    }
-    for (const parent of parents) {
-      if (!OID_HEX_REGEX.test(parent)) {
-        throw new Error(`Invalid parent OID for commit-tree: "${parent}"`);
-      }
-    }
+    assertOid(treeOid, 'tree OID');
+    for (const parent of parents) assertOid(parent, 'parent OID');
 
-    const args = ['commit-tree', '--no-gpg-sign', treeOid];
-    for (const parent of parents) {
-      args.push('-p', parent);
-    }
-    args.push('-m', message);
-
-    const res = await this.exec(args, { env: SYNTHETIC_COMMIT_ENV, timeout });
-    if (res.exitCode !== 0 || !res.stdout.trim()) {
-      throw new Error(
-        `git commit-tree failed for tree ${treeOid} (exit ${res.exitCode}): ${res.stderr.trim()}`
-      );
-    }
-    return res.stdout.trim();
+    const args = ['commit-tree', treeOid, ...parents.flatMap((p) => ['-p', p]), '-m', message];
+    return (await this.read(args, { env: SYNTHETIC_COMMIT_ENV, timeout })).trim();
   }
 }
