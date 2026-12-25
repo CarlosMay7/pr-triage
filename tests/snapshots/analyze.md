@@ -3,7 +3,7 @@
 > Git 2.52.0 · merge method: merge · 1234 ms · 2026-01-01T00:00:00.000Z
 
 > ⚠️ **Partial report:** some results are missing.
-> - #9: not compared with the others, because of the maximum number of files per pull request
+> - #9: the conflicts with other pull requests are not listed, because of the maximum number of files
 > - #11: the base branch does not exist
 > - Branch "gone" does not exist on the remote: its pull requests were not analyzed.
 

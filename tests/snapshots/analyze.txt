@@ -4,7 +4,7 @@
 =================================================================
 
   [PARTIAL] Some results are missing.
-  [SKIPPED] #9: not compared with the others, because of the maximum number of files per pull request
+  [SKIPPED] #9: the conflicts with other pull requests are not listed, because of the maximum number of files
   [SKIPPED] #11: the base branch does not exist
   [WARNING] Branch "gone" does not exist on the remote: its pull requests were not analyzed.
 

@@ -52,7 +52,7 @@ const SKIP_TEXT: Record<SkipReason, string> = {
   timeout: 'merging into the base branch took too long',
   evaluation_error: 'git failed on a merge, so a conflict may be missing',
   time_budget_exceeded: 'some comparisons, trains or labels are missing, for lack of time',
-  mega_pr: 'not compared with the others, because of the maximum number of files per pull request',
+  mega_pr: 'the conflicts with other pull requests are not listed, because of the maximum number of files',
   base_not_found: 'the base branch does not exist',
 };
 
