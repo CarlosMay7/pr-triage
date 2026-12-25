@@ -1,156 +1,93 @@
-# GitHub Action Usage (`pr-triage`)
+# GitHub Action
 
-`pr-triage` runs as a **stateless diagnostic advisor** before GitHub Merge Queue: it inspects open Pull Requests in memory using isolated Git `merge-ort` operations and reports cross-PR conflicts, no-op/duplicate/subsumed PRs, stale CI, and verified merge-train candidates.
+All the inputs and outputs, with their default values, are in [`action.yml`](../action.yml). These are complete workflows for the two commands.
 
-## Recommended Workflow
+## Report on all the open pull requests
 
-Copy this example into `.github/workflows/pr-triage.yml`:
+`.github/workflows/pr-triage.yml`:
 
 ```yaml
 name: PR Triage
 
 on:
-  push:
-    branches: [main]
   schedule:
-    - cron: '0 */4 * * *'
+    - cron: '17 */4 * * *'
   workflow_dispatch:
-
-# Cancel superseded runs during push bursts
-concurrency:
-  group: pr-triage-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
   pull-requests: read
-  # Add `pull-requests: write` ONLY if you enable `post-comment: 'true'`.
 
 jobs:
   triage:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (full history, blobless filter)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
 
-      - name: Run PR Triage
+      - uses: CarlosMay7/pr-triage@main
         id: triage
-        uses: CarlosMay7/pr-triage@main
         with:
           base-branches: main
-          stale-threshold: '10'
-          max-files-per-pr: '500'
-          time-budget-ms: '60000'
-          ignore-hot-files: 'package-lock.json,pnpm-lock.yaml'
-          write-summary: 'true'
+          ignore-hot-files: '*-lock.json,*-lock.yaml'
 
-      - name: Upload JSON report
-        if: always()
-        uses: actions/upload-artifact@v4
+      # Optional: keep the report as JSON
+      - uses: actions/upload-artifact@v7
         with:
           name: pr-triage-report
           path: ${{ steps.triage.outputs.report-path }}
 ```
 
-### Why `fetch-depth: 0` and `filter: blob:none`?
+The report is in the summary of the job. To have it in an issue too, add `issues: write` to the permissions, and `post-comment: true` and `comment-pr-number: 123` to the inputs. The same comment is updated in every run.
 
-A shallow checkout (`fetch-depth: 1`) cannot compute merge bases for PRs branched before the cutoff commit and fails with `fatal: refusing to merge unrelated histories`. Configuring `fetch-depth: 0` with `filter: blob:none` keeps the full commit graph while fetching blobs lazily. If the checkout is still shallow, `pr-triage` in CI mode automatically runs `git fetch --unshallow --filter=blob:none origin` before analysis.
+## Check a pull request before it enters the merge queue
 
-> **Never pass `--filter` in a developer's local clone.** That behavior is strictly restricted to CI mode (`ciMode: true`).
-
-## Security Notes
-
-- **Never use `pull_request_target` to execute untrusted fork code.** `pr-triage` only reads Git objects and PR metadata; run it on `push`, `schedule`, or `workflow_dispatch`.
-- **Minimal permissions:** use `contents: read` and `pull-requests: read` by default. Grant `pull-requests: write` **only** when `post-comment: 'true'` is enabled.
-- **Input & output safety:** PR titles, branch names, file paths, and conflict messages are escaped against Markdown/HTML injection and `@mention` spam (`@\u200b`). Step summaries are capped at **1 MiB** (UTF-8 bytes) and PR comments at **65,536 characters**.
-- **Secret handling:** tokens are never logged or included in error messages.
-
-## Optional Sticky PR Comment
-
-To maintain a single updated comment (`<!-- pr-triage-report -->`) on a tracking issue or PR:
+`.github/workflows/merge-queue-check.yml`:
 
 ```yaml
-permissions:
-  contents: read
-  pull-requests: write
-
-# Inside job steps:
-      - name: Run PR Triage with sticky comment
-        uses: CarlosMay7/pr-triage@main
-        with:
-          post-comment: 'true'
-          comment-pr-number: '42'
-```
-
-## Merge Queue Pre-Check (`mode: check-queue`)
-
-Run a fast read-only check on every PR targeting a Merge Queue-enabled branch (e.g. `Dev`) before enqueueing it:
-
-```yaml
-name: Merge Queue Pre-Check (Dev)
+name: Merge queue check
 
 on:
   pull_request:
-    branches: [Dev]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
-  pull-requests: read # use write only if post-comment: 'true'
+  pull-requests: read
 
 concurrency:
-  group: pr-triage-mq-${{ github.event.pull_request.number }}
+  group: merge-queue-check-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   check-queue:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: Dev
           fetch-depth: 0
           filter: blob:none
 
-      - name: Pre-check against Dev Merge Queue
-        uses: CarlosMay7/pr-triage@v0.1.0
+      - uses: CarlosMay7/pr-triage@main
         with:
           mode: check-queue
-          base-branches: Dev
           pr-number: ${{ github.event.pull_request.number }}
-          fail-on-blocked: 'true'
-          write-summary: 'true'
 ```
 
-## Inputs
+The step fails unless the pull request is ready. With `fail-on-blocked: false` it only informs, and the next steps can use the `verdict` output: `ready`, `blocked` or `unknown`.
 
-| Input | Required | Default | Description |
-|---|---|---|---|
-| `mode` | No | `'analyze'` | Execution mode: `'analyze'` or `'check-queue'`. |
-| `pr-number` | Conditional | `''` | Candidate PR number (required when `mode` is `'check-queue'`). |
-| `fail-on-blocked` | No | `'true'` | In `check-queue` mode, fail the step (exit 1) when blocked. |
-| `token` | No | `${{ github.token }}` | GitHub token for GraphQL metadata and optional comments. |
-| `repository` | No | `${{ github.repository }}` | Repository slug in `owner/repo` format. |
-| `base-branches` | No | `''` | Optional comma-separated list of base branch names. |
-| `stale-threshold` | No | `'10'` | Commits behind base (or last CI base) before marking a PR stale. |
-| `max-files-per-pr` | No | `'500'` | Max changed files per PR before skipping pairwise checks. |
-| `time-budget-ms` | No | `'60000'` | Overall time budget in milliseconds before returning a partial report. |
-| `ignore-hot-files` | No | `''` | Optional comma-separated hot file globs ignored during pruning. |
-| `write-summary` | No | `'true'` | Append Markdown report to `GITHUB_STEP_SUMMARY` (≤ 1 MiB UTF-8). |
-| `post-comment` | No | `'false'` | Create or update sticky comment (`<!-- pr-triage-report -->`). |
-| `comment-pr-number` | Conditional | `''` | Target PR/issue number (required when `post-comment` is `'true'`). |
-| `working-directory` | No | `'.'` | Path to the checked-out Git repository. |
+- **Use it as advice, not as a required check.** The result is of the moment when it ran, and the queue changes later. If you do make it required, add `merge_group:` to the triggers and skip the job for that event (`if: github.event_name == 'pull_request'`): GitHub counts a skipped job as passed, and without the trigger the queue would wait for it forever.
+- To post the result in the pull request, add `post-comment: true` to the inputs and `pull-requests: write` to the permissions.
+- If the token cannot read the merge queue, the step fails and says so. Use the `token` input with one that can.
 
-## Outputs
+## Good to know
 
-| Output | Description |
-|---|---|
-| `partial` | `'true'` if the run stopped early due to `time-budget-ms`, else `'false'`. |
-| `total-prs` | Total number of open PRs analyzed. |
-| `base-conflicts` | Number of PRs conflicting directly with their base branch. |
-| `cross-conflicts` | Number of PR pairs with cross-PR conflicts. |
-| `merge-trains` | Number of candidate merge trains computed. |
-| `report-path` | Filesystem path to the serialized JSON report. |
-| `can-enqueue` | In `check-queue` mode, `'true'` if the candidate PR can cleanly enter the Merge Queue, else `'false'`. |
+- **The checkout needs all the history** (`fetch-depth: 0`): without it, Git cannot find where the older branches started. `filter: blob:none` skips the content of the files, and Git downloads later only the ones that it needs. A shallow checkout is completed automatically.
+- **Private repositories** need the credentials that `actions/checkout` leaves for Git, so do not use `persist-credentials: false`.
+- **Pull requests from forks** have a read-only token. The check works, but the comment cannot be posted, which is only a warning. Do not use `pull_request_target` to avoid it unless you know its risks.
+- **Use a job only for this.** The Action installs Node.js 22, and that would change the version for the steps that come after it.
+- **Nothing from the pull requests is executed.** Their commits are only read, and the titles and file names are escaped in the summary, the comment and the log.
+- **Pin the version** if you need stability: replace `@main` with the SHA of a commit.
