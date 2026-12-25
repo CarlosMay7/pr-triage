@@ -124,7 +124,7 @@ export class BatchMergeCoordinator {
       const child = spawn('git', ['merge-tree', '--write-tree', '--stdin', '-z'], {
         cwd: sandbox.emptyWorkTree,
         env: sandbox.getMergeEnv(),
-        signal,
+        signal: AbortSignal.any([signal, sandbox.signal]),
         killSignal: 'SIGKILL',
       });
       const results: MergeEvaluation[] = [];
@@ -183,7 +183,7 @@ export class BatchMergeCoordinator {
       });
       child.on('close', (code, killedBy) => {
         if (stopped) return;
-        readResults(); // a record with submodule advice (Git 2.40-2.44) ends in a single NUL
+        readResults(); // a record with submodule advice (Git 2.39-2.44) ends in a single NUL
         // 128 is how git reports that it cannot do the next merge. In any other case, like when it is killed,
         // there can be finished merges that it did not print.
         const isNextToBlame = code === 128 && pending.every((chunk) => chunk.length === 0);

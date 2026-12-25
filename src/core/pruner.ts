@@ -1,6 +1,6 @@
 import type { GitRunner } from './git-runner.js';
 
-/** The paths through which a PR can interact with another one. */
+/** How a PR can interact with another one. */
 export interface PathProfile {
   /** Files that change on the base when the PR lands. */
   changedFiles: Set<string>;
@@ -10,49 +10,50 @@ export interface PathProfile {
   parentDirs: Set<string>;
   /** Directories that stop existing: Git treats them as renamed and moves other PRs' new files. */
   vanishedDirs: Set<string>;
-  /**
-   * The PR touches something that the base has deleted or moved since the branch was created. Git looks for its
-   * new name among all the new files, also the ones of other PRs, so any of them could change the result.
-   */
+  /** Commits that are not in the base. When two PRs share one, Git compares them from it and not from the base. */
+  commits: Set<string>;
+  /** Its paths are not enough to know with which PRs it interacts. */
   interactsWithAll: boolean;
 }
 
-/**
- * @param landed the base's tree before and after the PR lands
- * @param branches the base and the PR's head, when the PR was cut from an older base
- * @param timeout limit for the whole function, in milliseconds
- */
+export interface PrChange {
+  /** The base's tree before and after the PR lands. */
+  landed: [before: string, after: string];
+  commits: Set<string>;
+  /** The base and the PR's head, when the PR was cut from an older base. */
+  branches?: [base: string, head: string];
+}
+
+/** @param timeout limit for the whole function, in milliseconds */
 export async function buildPathProfile(
   runner: GitRunner,
-  landed: [before: string, after: string],
-  branches?: [base: string, head: string],
+  { landed, commits, branches }: PrChange,
   timeout = Number.POSITIVE_INFINITY
 ): Promise<PathProfile> {
   const deadline = Date.now() + timeout;
-  const git: RunGit = async (args, stdin) => {
-    const res = await runner.exec(args, { stdin, timeout: deadline - Date.now() });
-    if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
-    return res.stdout;
-  };
+  const git: RunGit = (args, stdin) => runner.read(args, { stdin, timeout: deadline - Date.now() });
 
   const result = await readDiff(git, ...landed);
-  const profile: PathProfile = { ...result, changedFiles: result.files, interactsWithAll: false };
+  const profile: PathProfile = { ...result, changedFiles: result.files, commits, interactsWithAll: false };
   if (!branches) return profile;
 
   const [base, head] = branches;
-  // There are several merge bases when the two branches were merged into each other
   const mergeBases = (await git(['merge-base', '--all', base, head])).split('\n').filter(Boolean);
-  for (const mergeBase of mergeBases) {
-    const own = await readDiff(git, mergeBase, head);
-    profile.files = profile.files.union(own.files);
-    profile.parentDirs = profile.parentDirs.union(own.parentDirs);
-    profile.vanishedDirs = profile.vanishedDirs.union(own.vanishedDirs);
+  // Two branches that were merged into each other have several: Git merges them into one that is not in the history
+  if (mergeBases.length > 1) return { ...profile, interactsWithAll: true };
 
-    const meanwhile = await readDiff(git, mergeBase, base);
-    profile.interactsWithAll ||=
-      !own.files.isDisjointFrom(meanwhile.deletedFiles) || !own.parentDirs.isDisjointFrom(meanwhile.vanishedDirs);
-  }
-  return profile;
+  const own = await readDiff(git, mergeBases[0], head);
+  const meanwhile = await readDiff(git, mergeBases[0], base);
+  return {
+    ...profile,
+    files: result.files.union(own.files),
+    parentDirs: result.parentDirs.union(own.parentDirs),
+    vanishedDirs: result.vanishedDirs.union(own.vanishedDirs),
+    // The PR touches something that the base has deleted or moved since the branch was created. Git looks for its
+    // new name among all the new files, also the ones of other PRs, so any of them could change the result.
+    interactsWithAll:
+      !own.files.isDisjointFrom(meanwhile.deletedFiles) || !own.parentDirs.isDisjointFrom(meanwhile.vanishedDirs),
+  };
 }
 
 /** Whether two PRs could conflict. Only these pairs are merged: the others have nothing in common. */
@@ -60,6 +61,7 @@ export function canInteract(a: PathProfile, b: PathProfile): boolean {
   return (
     a.interactsWithAll ||
     b.interactsWithAll ||
+    !a.commits.isDisjointFrom(b.commits) ||
     !a.files.isDisjointFrom(b.files) ||
     !a.files.isDisjointFrom(b.parentDirs) ||
     !b.files.isDisjointFrom(a.parentDirs) ||

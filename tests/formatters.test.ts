@@ -12,11 +12,11 @@ const SAME_IN_EVERY_RUN = { executionTimeMs: 1234, timestamp: '2026-01-01T00:00:
 
 /** The two reports of a project, with something to say in every section. */
 async function createReports(): Promise<{ triage: TriageReport; queue: MergeQueueCheckReport }> {
-  using project = new Project({ 'app.ts': text(), 'config.ts': text(), 'package-lock.json': text() });
+  using project = new Project({ 'app.ts': text(), 'config.ts': text(), 'date.ts': text(), 'package-lock.json': text() });
   const old = project.sha('main');
-  project.commit('main', { files: { 'config.ts': text({ 5: 'main' }) } });
+  project.commit('main', { files: { 'config.ts': text({ 5: 'main' }), 'lib/date.ts': text() } });
   const first = project.openPr(1, { title: 'Add coupons', author: 'ana', files: { 'app.ts': text({ 2: 'one' }) } });
-  project.openPr(2, { title: 'Add gift cards', files: { 'app.ts': text({ 2: 'two' }), 'package-lock.json': text({ 3: 'two' }) } });
+  project.openPr(2, { title: 'Add gift cards', isDraft: true, files: { 'app.ts': text({ 2: 'two' }), 'package-lock.json': text({ 3: 'two' }) } });
   project.openPr(3, { title: 'Update zod', author: 'renovate', files: { 'package-lock.json': text({ 3: 'three' }) } });
   project.openPr(4, { title: 'Change the timeout', parents: [old], files: { 'config.ts': text({ 5: 'four' }) } });
   project.openPr(5, { title: 'Already merged', author: null, parents: [old], files: { 'config.ts': text({ 5: 'main' }) } });
@@ -24,6 +24,10 @@ async function createReports(): Promise<{ triage: TriageReport; queue: MergeQueu
   project.openPr(7, { title: 'More coupons', isDraft: true, parents: [first], files: { 'more.ts': 'more\n' } });
   project.openPr(8, { title: 'Coupon form', baseRefName: 'branch-1', files: { 'form.ts': 'form\n' } });
   project.openPr(9, { title: 'Big change', files: { 'a.ts': 'a\n', 'b.ts': 'b\n', 'c.ts': 'c\n', 'd.ts': 'd\n' } });
+  project.openPr(10, { title: 'Coupons, again', files: { 'app.ts': text({ 2: 'one' }) } });
+  project.openPr(11, { title: 'Old target', baseRefName: 'gone', parents: [old], files: { 'gone.ts': 'gone\n' } });
+  project.openPr(12, { title: 'Remove what is now in lib', files: { 'date.ts': null } });
+  project.openPr(13, { title: 'Fix the dates', parents: [old], files: { 'date.ts': text({ 2: 'fixed' }) } });
   project.queues.main = { prs: [3, 1, 6], mergeMethod: 'SQUASH' };
 
   const triage = await project.analyze({ staleThreshold: 0, maxFilesPerPR: 3, ignoreHotFiles: ['*-lock.json'] });
@@ -32,7 +36,7 @@ async function createReports(): Promise<{ triage: TriageReport; queue: MergeQueu
 }
 
 /** What someone could write in a title, a branch, a file name... */
-const HOSTILE = '|@admin <img src=x> [a](//x) `b` \n# c \x1b[2Jd\x1b]0;e\x07 \u202ef \\|';
+const HOSTILE = '|@admin <img src=x> [a](//x) https://x.io www.x.io `b` \n# c \x1b[2Jd\x1b]0;e\x07 \u202ef \\|';
 
 /** Adds it to every text that a contributor can choose, or that git can repeat. */
 function poison<T>(report: T): T {
@@ -82,7 +86,7 @@ describe('the reports', () => {
     }
     for (const [, poisoned] of markdown) {
       const outsideCode = poisoned.replace(/`[^`\n]*`/g, '');
-      expect(outsideCode).not.toMatch(/@admin|<img|(?<!\\)\[a|`/);
+      expect(outsideCode).not.toMatch(/@admin|<img|(?<!\\)\[a|:\/\/x|www\.x|`/);
     }
   });
 });

@@ -1,7 +1,7 @@
 export async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
-  fn: (item: T, index: number) => Promise<R>
+  fn: (item: T) => Promise<R>
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let nextIndex = 0;
@@ -10,7 +10,7 @@ export async function mapWithConcurrency<T, R>(
     Array.from({ length: workerCount }, async () => {
       while (nextIndex < items.length) {
         const current = nextIndex++;
-        results[current] = await fn(items[current], current);
+        results[current] = await fn(items[current]);
       }
     })
   );

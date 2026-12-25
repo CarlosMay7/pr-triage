@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { formatTriageConsole } from '../src/formatters/console.js';
+import { formatTriageMarkdown } from '../src/formatters/markdown.js';
+import { breakGit } from './helpers/broken-git.js';
 import { diagnosticsOf, git, pairResults, Project, trainsOf } from './helpers/project.js';
 import { text } from './helpers/text.js';
 
 describe('analyze', () => {
+  afterEach(() => void vi.unstubAllEnvs());
+
   it('diagnoses every PR, the pairs that can interact and the trains', async () => {
     using project = new Project({ 'app.ts': text(), 'config.ts': text(), 'docs.md': text() });
     const old = project.sha('main');
@@ -54,7 +59,7 @@ describe('analyze', () => {
     project.openPr(3, { files: change });
     project.openPr(4, { parents: [first], files: { 'more.ts': 'more\n' } });
     // The same branch name in a fork is not the base of #2
-    project.openPr(5, { headRepo: 'someone/shop', headRefName: 'branch-1', files: { 'fork.ts': 'fork\n' } });
+    project.openPr(5, { isFromFork: true, headRefName: 'branch-1', files: { 'fork.ts': 'fork\n' } });
 
     const { reportsByBase } = await project.analyze();
 
@@ -120,6 +125,21 @@ describe('analyze', () => {
     expect(trainsOf(report)).toEqual([[1, 2], [3]]);
   });
 
+  it('says when a conflict depends on the order, and puts the PRs of a train in the good one', async () => {
+    using project = new Project({ 'helper.ts': text() });
+    const old = project.sha('main');
+    project.commit('main', { files: { 'lib/helper.ts': text() } });
+    // After #1, Git thinks that the file was moved to lib/, and takes the change of #2 there
+    project.openPr(1, { parents: [old], files: { 'helper.ts': null } });
+    project.openPr(2, { parents: [old], files: { 'helper.ts': text({ 2: 'two' }) } });
+
+    const { pairMatrix, mergeTrains } = await project.analyzeMain();
+
+    const status = { evaluation: { status: 'conflict' }, onlyInThisOrder: true };
+    expect(pairMatrix).toMatchObject([{ prA: 2, prB: 1, status }]);
+    expect(mergeTrains.map((train) => train.orderedPrNumbers)).toEqual([[1, 2]]);
+  });
+
   it('compares with the branches as they are on GitHub, not in the clone', async () => {
     using project = new Project({ 'app.ts': text() });
     project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
@@ -136,6 +156,7 @@ describe('analyze', () => {
     using project = new Project({ 'app.ts': text() });
     const current = project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
     project.openPr(2, { files: { 'other.ts': 'two\n' } });
+    project.commit('main', { files: { 'new.ts': 'new\n' } });
     project.pullRequests[0].headSha = 'f'.repeat(40);
 
     const report = await project.analyzeMain();
@@ -187,7 +208,7 @@ describe('analyze', () => {
   it('does not compare PRs with too many files, and says so', async () => {
     using project = new Project({ 'app.ts': text() });
     project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }), 'extra.ts': 'extra\n' } });
-    project.openPr(2, { files: { 'app.ts': text({ 2: 'two' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 9: 'two' }) } });
 
     const report = await project.analyzeMain({ maxFilesPerPR: 1 });
 
@@ -221,6 +242,23 @@ describe('analyze', () => {
     expect(diagnosticsOf(report, 1).baseEvaluation).toMatchObject({ status: 'error', reason: 'unrelated_histories' });
     expect(diagnosticsOf(report, 2).baseEvaluation.status).toBe('clean');
     expect(report.partial).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('says what is missing when git fails', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    const second = project.openPr(2, { files: { 'app.ts': text({ 2: 'two' }) } });
+    const third = project.openPr(3, { files: { 'three.ts': 'three\n' } });
+    // It crashes with #3, and with #2 after #1
+    breakGit(project.dir, `*" ${third}"*) kill -9 $$ ;; "${project.sha('main')} "*) ;; *" ${second}"*) kill -9 $$ ;;`);
+
+    const report = await project.analyze();
+
+    expect(pairResults(report.reportsByBase.main)).toEqual({ '1-2': 'error' });
+    expect(report).toMatchObject({ partial: true, skippedPRs: [3, 1, 2].map((prNumber) => ({ prNumber, reason: 'evaluation_error' })) });
+    for (const shown of [formatTriageConsole(report), formatTriageMarkdown(report)]) {
+      expect(shown).toMatch(/#1 (vs|and) #2 could not be compared: git failed: git merge-tree ended early \(SIGKILL\)/);
+    }
   });
 
   it('says that nothing was evaluated when there is no time', async () => {

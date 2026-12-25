@@ -39,15 +39,12 @@ export function formatTriageConsole(report: TriageReport): string {
 
     if (crossConflicts.length + ignoredConflicts.length + failedPairs.length > 0) {
       lines.push('  💥 Cross-PR Conflicts:');
-      for (const { prA, prB, files } of crossConflicts) {
-        lines.push(`     #${prA} vs #${prB} -> ${listFiles(files, plain)}`);
-      }
+      for (const { prs, files } of crossConflicts) lines.push(`     ${prs} -> ${listFiles(files, plain)}`);
       for (const { prA, prB, reason } of failedPairs) {
         lines.push(`     #${prA} vs #${prB} could not be compared: ${plain(reason)}`);
       }
       if (ignoredConflicts.length > 0) {
-        const pairs = ignoredConflicts.map(({ prA, prB }) => `#${prA} vs #${prB}`).join(', ');
-        lines.push(`     Only in ignored files: ${pairs}`);
+        lines.push(`     Only in ignored files: ${ignoredConflicts.map(({ prs }) => prs).join(', ')}`);
       }
       lines.push('');
     }
@@ -75,7 +72,7 @@ export function formatMergeQueueConsole(report: MergeQueueCheckReport): string {
   const lines = [
     DOUBLE_LINE,
     `🚦 MERGE QUEUE CHECK: ${plain(report.repo)} (${plain(report.branch)})`,
-    `   Candidate: #${candidate.number} "${plain(candidate.title)}" (${candidate.headSha.slice(0, 8)})`,
+    `   Candidate: #${candidate.prNumber} "${plain(candidate.title)}" (${candidate.headSha.slice(0, 8)})`,
     `   Verdict:   ${VERDICT[report.verdict]}`,
     `   ${plain(gitName(report.gitVersion))} | Merge method: ${report.mergeMethod} | Time: ${report.executionTimeMs}ms`,
     DOUBLE_LINE,
@@ -91,14 +88,14 @@ export function formatMergeQueueConsole(report: MergeQueueCheckReport): string {
     const detail = describeResult(evaluation);
     if (detail) lines.push(`             ${detail}`);
   };
-  step(`#${candidate.number} into ${plain(report.branch)} (${report.baseSha.slice(0, 8)})`, report.baseEvaluation);
+  step(`#${candidate.prNumber} into ${plain(report.branch)} (${report.baseSha.slice(0, 8)})`, report.baseEvaluation);
   for (const entry of queueEntries) {
     step(`Queue ${entry.position}: #${entry.prNumber} "${plain(entry.title)}"`, entry.evaluation);
     if (entry.conflictsWithCandidate.length > 0) {
-      lines.push(`             conflicts with #${candidate.number} in ${listFiles(entry.conflictsWithCandidate, plain)}`);
+      lines.push(`             conflicts with #${candidate.prNumber} in ${listFiles(entry.conflictsWithCandidate, plain)}`);
     }
   }
-  if (report.queueEvaluation) step(`#${candidate.number} after the queue`, report.queueEvaluation);
+  if (report.queueEvaluation) step(`#${candidate.prNumber} after the queue`, report.queueEvaluation);
   return lines.join('\n');
 }
 

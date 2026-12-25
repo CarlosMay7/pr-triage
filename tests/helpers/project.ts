@@ -11,6 +11,8 @@ import { fakeGitHub, type FakePullRequest, type FakeQueue } from './fake-github.
 export interface Changes {
   files?: Record<string, string | Buffer | null>;
   rename?: Record<string, string>;
+  /** Commit of each submodule. */
+  submodules?: Record<string, string>;
 }
 
 interface CommitOptions extends Changes {
@@ -48,12 +50,12 @@ export class Project {
   }
 
   /** Opens a pull request with one commit on top of `parents` (default: the tip of its base branch). */
-  public openPr(number: number, { files, rename, parents, ...pr }: PullRequestOptions): string {
+  public openPr(number: number, { files, rename, submodules, parents, ...pr }: PullRequestOptions): string {
     const baseRefName = pr.baseRefName ?? 'main';
     const headRefName = pr.headRefName ?? `branch-${number}`;
-    const changes = { files, rename, parents: parents ?? [this.sha(baseRefName)] };
+    const changes = { files, rename, submodules, parents: parents ?? [this.sha(baseRefName)] };
     const headSha = this.commitTo(`refs/pull/${number}/head`, changes);
-    if (!pr.headRepo) git(this.origin, 'update-ref', `refs/heads/${headRefName}`, headSha);
+    if (!pr.isFromFork) git(this.origin, 'update-ref', `refs/heads/${headRefName}`, headSha);
     this.pullRequests.push({ ...pr, number, headSha, headRefName, baseRefName });
     return headSha;
   }
@@ -84,10 +86,11 @@ export class Project {
   }
 
   private defaults() {
-    return { owner: this.owner, repo: this.repo, token: 'token', repoDir: this.clone, fetch: this.fetch };
+    const repository = { owner: this.owner, repo: this.repo };
+    return { repository, token: 'token', repoDir: this.clone, fetch: this.fetch };
   }
 
-  private commitTo(ref: string, { files = {}, rename = {}, parents }: CommitOptions): string {
+  private commitTo(ref: string, { files = {}, rename = {}, submodules = {}, parents }: CommitOptions): string {
     const stream: Array<string | Buffer> = [
       `commit ${ref}\nmark :1\ncommitter Dev <dev@example.com> 1700000000 +0000\ndata ${ref.length}\n${ref}\n`,
     ];
@@ -95,6 +98,7 @@ export class Project {
     if (parent) stream.push(`from ${parent}\n`);
     for (const other of merged) stream.push(`merge ${other}\n`);
     for (const [from, to] of Object.entries(rename)) stream.push(`R ${JSON.stringify(from)} ${JSON.stringify(to)}\n`);
+    for (const [dir, sha] of Object.entries(submodules)) stream.push(`M 160000 ${sha} ${dir}\n`);
     for (const [file, content] of Object.entries(files)) {
       if (content === null) {
         stream.push(`D ${file}\n`);
@@ -119,7 +123,7 @@ export function diagnosticsOf(report: BaseBranchReport, prNumber: number): PRDia
   return report.diagnostics.find((d) => d.prNumber === prNumber)!;
 }
 
-/** 'clean', 'conflict', 'error', 'skipped' or 'pruned', by pair: { '1-2': 'conflict' }. */
+/** 'clean', 'conflict', 'error' or 'skipped', by pair: { '1-2': 'conflict' }. The pairs that were not compared are missing. */
 export function pairResults(report: BaseBranchReport): Record<string, string> {
   const describe = (status: PairStatus) => (status.state === 'evaluated' ? status.evaluation.status : status.state);
   return Object.fromEntries(report.pairMatrix.map((pair) => [`${pair.prA}-${pair.prB}`, describe(pair.status)]));

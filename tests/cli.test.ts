@@ -12,11 +12,11 @@ describe('the options', () => {
     argv.push('--ignore-hot-files', '*.lock', '--ignore-hot-files', 'dist/**', '--cwd', '/tmp', '--format', 'json', '--output', 'r.json');
     expect(parseCliArgs(argv)).toEqual({
       kind: 'analyze',
-      slug: { owner: 'acme', repo: 'shop' },
       token: 't',
       format: 'json',
       output: 'r.json',
       options: {
+        repository: { owner: 'acme', repo: 'shop' },
         repoDir: path.resolve('/tmp'),
         remote: 'upstream',
         ciMode: true,
@@ -90,6 +90,7 @@ describe('the commands', () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+    process.exitCode = undefined;
     project[Symbol.dispose]();
   });
 
@@ -123,6 +124,54 @@ describe('the commands', () => {
 
     expect(await run('analyze', '--format', 'markdown')).toBe(0);
     expect(output).toContain('# 🚦 PR Triage Report: `acme/shop`');
+
+    expect(await run('check-queue', '--pr', '1', '--format', 'json', '--output', file)).toBe(0);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ verdict: 'ready', candidate: { prNumber: 1 } });
+  });
+
+  it('only talk to the server of GitHub Enterprise when there is one', async () => {
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    git(project.clone, 'remote', 'set-url', 'origin', 'git@git.example.com:Acme/Shop.git');
+    git(project.clone, 'config', 'core.sshCommand', `git upload-pack '${project.origin}' #`);
+    git(project.clone, 'config', 'ssh.variant', 'simple');
+    const fetch = vi.fn(project.fetch);
+    vi.stubGlobal('fetch', fetch);
+    vi.stubEnv('GITHUB_GRAPHQL_URL', 'https://git.example.com/api/graphql');
+
+    expect(await run('analyze', '--token', 's3cret')).toBe(0);
+
+    const requests = fetch.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get('authorization')]);
+    expect(requests).toEqual([['https://git.example.com/api/graphql', 'Bearer s3cret']]);
+  });
+
+  it.skipIf(process.platform === 'win32')('ask gh for the token of the server that will receive it', async () => {
+    const gh = path.join(project.dir, 'gh');
+    fs.writeFileSync(gh, '#!/bin/sh\necho "token-of-$4"\n', { mode: 0o755 });
+    vi.stubEnv('PATH', `${project.dir}:${process.env.PATH}`);
+    vi.stubEnv('GITHUB_TOKEN', '');
+    vi.stubEnv('GH_TOKEN', '');
+    const fetch = vi.fn(project.fetch);
+    vi.stubGlobal('fetch', fetch);
+
+    await run('analyze');
+    vi.stubEnv('GITHUB_GRAPHQL_URL', 'https://git.example.com/api/graphql');
+    await run('analyze');
+
+    const tokens = fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get('authorization'));
+    expect(tokens).toEqual(['Bearer token-of-github.com', 'Bearer token-of-git.example.com']);
+  });
+
+  it('end the process with their exit code, or with 2 and the reason when they fail', async () => {
+    project.openPr(1, { state: 'CLOSED', files: { 'app.ts': text({ 2: 'one' }) } });
+    const start = async (...args: string[]) => {
+      vi.spyOn(process, 'argv', 'get').mockReturnValue(['node', 'pr-triage', ...args]);
+      vi.resetModules();
+      await import('../src/cli/index.js');
+      return process.exitCode;
+    };
+    expect(await start('check-queue', '--pr', '1', '--repo', 'acme/shop', '--cwd', project.clone)).toBe(1);
+    expect(await start('check-queue')).toBe(2);
+    expect(process.stderr.write).toHaveBeenLastCalledWith('Error: check-queue needs --pr <number>\n');
   });
 
   it('take the repository from the remote', async () => {
@@ -135,11 +184,10 @@ describe('the commands', () => {
     expect(await main(['analyze', '--cwd', project.clone, '--remote', 'upstream'])).toBe(0);
     expect(output).toContain('PR TRIAGE: acme/shop');
 
-    await expect(main(['analyze', '--cwd', project.clone])).rejects.toThrow(/Could not tell the repository from the URL.*Use --repo/);
     git(project.clone, 'remote', 'set-url', 'origin', 'https://user:s3cret@example.com/x');
-    const error = await main(['analyze', '--cwd', project.clone]).catch(String);
-    expect(error).toContain('"https://***@example.com/x"');
-    await expect(main(['analyze', '--cwd', project.dir])).rejects.toThrow(/Could not read the remote "origin".*not a git repository/);
+    const error = main(['analyze', '--cwd', project.clone]);
+    await expect(error).rejects.toThrow('Could not tell the repository from the URL of "origin" (https://***@example.com/x). Use --repo.');
+    await expect(main(['analyze', '--cwd', project.dir])).rejects.toThrow('Not a git repository');
   });
 
   it('show the help and the version', async () => {

@@ -1,6 +1,6 @@
 import { requestGitHub, type GitHubRepository } from './api.js';
 
-export const DEFAULT_API_URL = 'https://api.github.com';
+const DEFAULT_API_URL = 'https://api.github.com';
 /** Limit of GitHub for the text of a comment. */
 export const COMMENT_MAX_LENGTH = 65_536;
 

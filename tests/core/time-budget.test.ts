@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TriageAnalyzer } from '../../src/core/analyzer.js';
+import { analyzeBase } from '../../src/core/analyzer.js';
 import { Budget } from '../../src/core/budget.js';
 import { GitRunner, type GitExecOptions } from '../../src/core/git-runner.js';
 import { GitSandbox } from '../../src/core/git-sandbox.js';
@@ -13,25 +13,37 @@ async function analyzeUntil(command: string, nth = 1): Promise<BaseBranchReport>
   for (const n of [1, 2, 3]) project.openPr(n, { files: { 'app.ts': text({ [n * 3]: `changed by ${n}` }) } });
   const sha = project.sha('main');
   const base = { refName: 'main', sha, treeOid: git(project.origin, 'rev-parse', `${sha}^{tree}`) };
-  const prs = project.pullRequests.map(
-    (pr): PullRequestRef => ({ ...pr, title: '', author: null, headRepo: 'acme/shop', draft: false, updatedAt: '' })
-  );
+  const prs = project.pullRequests.map(({ number, headSha, headRefName, baseRefName }): PullRequestRef => {
+    return { prNumber: number, title: '', author: null, headSha, headRefName, baseRefName, isDraft: false, isFromFork: false };
+  });
 
   let clock = 0;
+  const unlimited: string[] = [];
   class SlowRunner extends GitRunner {
     public override exec(args: string[], options?: GitExecOptions) {
+      if (clock > 0 || !Number.isFinite(options?.timeout)) unlimited.push(args[0]);
       if (args[0] === command && --nth === 0) clock = 1_000_000;
       return super.exec(args, options);
     }
   }
   const sandbox = new GitSandbox(project.origin);
   try {
-    const analyzer = new TriageAnalyzer(new SlowRunner(sandbox), sandbox, { upstreamRepo: 'acme/shop' });
-    return await analyzer.analyzeBase(base, prs, prs, new Budget(60_000, () => clock));
+    const tools = { runner: new SlowRunner(sandbox), sandbox, budget: new Budget(60_000, () => clock) };
+    const report = await analyzeBase(tools, base, prs, prs, {});
+    expect(unlimited, 'commands that start after the end, or without a time limit').toEqual([]);
+    return report;
   } finally {
     sandbox.dispose();
   }
 }
+
+it('each phase only has a part of the time that is left', () => {
+  let clock = 0;
+  const budget = new Budget(1000, () => clock);
+  expect(budget.phaseDeadline(0.5)).toBe(500);
+  clock = 600;
+  expect(budget.phaseDeadline(0.5)).toBe(800);
+});
 
 describe('when the time runs out', () => {
   it.each([
@@ -43,8 +55,7 @@ describe('when the time runs out', () => {
 
     expect(report.partial).toBe(true);
     expect(report.diagnostics.map((d) => d.baseEvaluation.status)).toEqual(['clean', 'clean', 'clean']);
-    const skipped = { state: 'skipped', reason: 'time_budget_exceeded' };
-    expect(report.pairMatrix.map((pair) => pair.status)).toEqual([skipped, skipped, skipped]);
+    expect(report.pairMatrix.filter((pair) => pair.status.state === 'evaluated')).toEqual([]);
     expect(report.prunedPairCount).toBe(0);
     expect(report.mergeTrains).toEqual([]);
     expect(report.skippedPRs.map((s) => s.prNumber).sort()).toEqual([1, 2, 3]);

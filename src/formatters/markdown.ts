@@ -4,7 +4,7 @@ import type { MergeEvaluation, PRDiagnostics, TriageReport } from '../types.js';
 import { describeQueueNotes, describeSkipped, gitName, summarize } from './summary.js';
 import { code, markdown, plural } from './text.js';
 
-/** The most important sections go first, because a long report is cut to fit in a comment. */
+/** The most important sections of each branch go first, because a long report is cut to fit in a comment. */
 export function formatTriageMarkdown(report: TriageReport): string {
   const lines = [
     `# 🚦 PR Triage Report: ${code(report.repo)}`,
@@ -21,7 +21,7 @@ export function formatTriageMarkdown(report: TriageReport): string {
   if (bases.length === 0) lines.push('No open pull requests to analyze.');
 
   for (const base of bases) {
-    const summary = summarize(base);
+    const summary = summarize(base, '⚔️');
     const name = code(base.baseRefName);
     lines.push(
       `## Base Branch: ${name}`,
@@ -49,8 +49,8 @@ export function formatTriageMarkdown(report: TriageReport): string {
           '| PRs | Category | Conflicting Files |',
           '|---|---|---|'
         );
-        for (const { prA, prB, files, categories } of crossConflicts) {
-          lines.push(`| #${prA} ⚔️ #${prB} | ${categories.map(code).join(', ')} | ${listFiles(files, code)} |`);
+        for (const { prs, files, categories } of crossConflicts) {
+          lines.push(`| ${prs} | ${categories.map(code).join(', ')} | ${listFiles(files, code)} |`);
         }
         lines.push('');
       }
@@ -58,8 +58,7 @@ export function formatTriageMarkdown(report: TriageReport): string {
         lines.push(`- ⚠️ #${prA} and #${prB} could not be compared: ${markdown(reason)}`);
       }
       if (ignoredConflicts.length > 0) {
-        const pairs = ignoredConflicts.map(({ prA, prB }) => `#${prA} ⚔️ #${prB}`).join(', ');
-        lines.push(`- Only in ignored files: ${pairs}`);
+        lines.push(`- Only in ignored files: ${ignoredConflicts.map(({ prs }) => prs).join(', ')}`);
       }
       if (lines.at(-1) !== '') lines.push('');
     }
@@ -109,7 +108,7 @@ const VERDICT: Record<QueueVerdict, string> = {
 export function formatMergeQueueMarkdown(report: MergeQueueCheckReport): string {
   const { candidate, queueEntries } = report;
   const lines = [
-    `# 🚦 Merge Queue Check: PR #${candidate.number}`,
+    `# 🚦 Merge Queue Check: PR #${candidate.prNumber}`,
     '',
     `**${VERDICT[report.verdict]}**`,
     '',
@@ -135,7 +134,7 @@ export function formatMergeQueueMarkdown(report: MergeQueueCheckReport): string 
     lines.push(
       '### Queue Ahead of It',
       '',
-      `| Position | PR | Title | Merge in the Queue | Conflicts with #${candidate.number} in |`,
+      `| Position | PR | Title | Merge in the Queue | Conflicts with #${candidate.prNumber} in |`,
       '|---|---|---|---|---|'
     );
     for (const entry of queueEntries) {

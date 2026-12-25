@@ -47,7 +47,7 @@ describe('parseMergeTreeBlock', () => {
     'vendor/lib', 'CONFLICT (submodule)', 'CONFLICT (submodule): Merge conflict in vendor/lib\n',
     'Recursive merging with submodules currently only supports trivial cases.\n - come back to superproject and run:\n\n'];
 
-  it('reads a submodule conflict, with the advice that Git 2.40 to 2.44 adds', () => {
+  it('reads a submodule conflict, with the advice that Git 2.39 to 2.44 adds', () => {
     const output = Buffer.from([...submodule, '1', 'f'.repeat(40), '', ''].join('\0'));
     const conflict = { paths: ['vendor/lib'], category: 'submodule' };
     expect(parseAll(output)).toMatchObject([{ status: 'conflict', conflicts: [conflict] }, { status: 'clean' }]);

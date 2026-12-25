@@ -50,6 +50,10 @@ function createProject(): Project {
   const crossed = project.commit('crossed', { ...merged, parents: [side, main] });
   open(18, { parents: [crossed], files: { 'side.ts': text({ 3: 'crossed' }) } });
   open(19, { files: { 'side.ts': text({ 3: 'changed' }) } });
+  // Both come from the same unmerged branch. #23 moves what it had added, so nothing of it is left in its diff
+  const shared = project.commit('shared', { parents: [project.sha('main')], files: { 'coupons/a.ts': 'a\n' } });
+  open(23, { parents: [shared], rename: { coupons: 'discounts' } });
+  open(24, { parents: [shared], files: { 'coupons/b.ts': 'b\n' } });
   return project;
 }
 
@@ -107,19 +111,31 @@ function compareWithReality(project: Project, report: BaseBranchReport, method: 
     if (merged) landed.set(prNumber, merged);
   }
 
-  const count = { conflict: 0, clean: 0, pruned: 0 };
-  const pairs = new Map(report.pairMatrix.map((pair) => [`${pair.prA}-${pair.prB}`, pair.status]));
-  for (const [prA, { commit }] of landed) {
-    for (const prB of landed.keys()) {
-      if (prB <= prA) continue;
-      const merged = real.merge(commit, prB);
-      const status = pairs.get(`${prA}-${prB}`);
-      if (!status) {
-        expect(merged, `#${prA} and #${prB} conflict, but they were not compared`).not.toBeNull();
+  const count = { conflict: 0, 'conflict in one order': 0, clean: 0, pruned: 0 };
+  const pairs = new Map(report.pairMatrix.map((pair) => [[pair.prA, pair.prB].sort((a, b) => a - b).join('-'), pair]));
+  for (const [a, landedA] of landed) {
+    for (const [b, landedB] of landed) {
+      if (b <= a) continue;
+      const names = `#${a} and #${b}`;
+      const aThenB = real.merge(landedA.commit, b);
+      const pair = pairs.get(`${a}-${b}`);
+      if (!pair) {
+        expect(aThenB, `${names} conflict, but they were not compared`).not.toBeNull();
         count.pruned += 1;
-      } else if (status.state === 'evaluated') {
-        expect(merged?.tree, `#${prA} and #${prB}`).toBe(treeOf(status.evaluation));
-        count[merged ? 'clean' : 'conflict'] += 1;
+        continue;
+      }
+      const bThenA = real.merge(landedB.commit, a);
+      const { status, prA } = pair;
+      if (status.state !== 'evaluated') throw new Error(`${names} were not evaluated`);
+      if (aThenB && bThenA) {
+        expect(status.evaluation, names).toMatchObject({ status: 'clean', treeOid: aThenB.tree });
+        count.clean += 1;
+      } else if (aThenB || bThenA) {
+        expect([status.evaluation.status, prA, status.onlyInThisOrder], names).toEqual(['conflict', aThenB ? b : a, true]);
+        count['conflict in one order'] += 1;
+      } else {
+        expect([status.evaluation.status, status.onlyInThisOrder], names).toEqual(['conflict', undefined]);
+        count.conflict += 1;
       }
     }
   }
@@ -142,7 +158,7 @@ describe.skipIf(process.platform === 'win32')('the results are the same as with 
     const count = compareWithReality(project, report, 'merge');
 
     expect(count.pruned).toBe(report.prunedPairCount);
-    expect(Math.min(...Object.values(count)), JSON.stringify(count)).toBeGreaterThan(5);
+    expect(Math.min(...Object.values(count)), JSON.stringify(count)).toBeGreaterThan(1);
   });
 
   it('with squash, where the history of the PRs is lost', async () => {
@@ -150,6 +166,8 @@ describe.skipIf(process.platform === 'win32')('the results are the same as with 
     project.pullRequests.splice(7); // the first ones are enough: some are stacked, or older than a rename
     const report = await project.analyzeMain({ mergeMethod: 'squash' });
 
-    expect(compareWithReality(project, report, 'squash').conflict).toBeGreaterThan(5);
+    const count = compareWithReality(project, report, 'squash');
+
+    expect(count.conflict + count['conflict in one order']).toBeGreaterThan(5);
   });
 });

@@ -16,7 +16,7 @@ export type ConflictCategory =
   | 'unknown';
 
 export interface ConflictDetail {
-  /** Paths involved (1 to 3, for renames and file location conflicts). */
+  /** Paths involved. There are several when files or directories were renamed. */
   paths: string[];
   /** Conflict type exactly as Git prints it, e.g. 'CONFLICT (contents)'. */
   rawType: string;
@@ -35,35 +35,30 @@ export type MergeEvaluation =
   | { status: 'timeout' };
 
 export interface PullRequestRef {
-  number: number;
+  prNumber: number;
   title: string;
   /** Null when the account was deleted (@ghost). */
   author: string | null;
-  /** 'owner/repo' the branch lives in, to tell apart equal branch names across forks. */
-  headRepo: string;
   headRefName: string;
   headSha: string;
   baseRefName: string;
-  draft: boolean;
-  updatedAt: string;
+  isDraft: boolean;
+  /** Its branch is in another repository. */
+  isFromFork: boolean;
 }
 
-export interface PRDiagnostics {
-  prNumber: number;
-  title: string;
-  author: string | null;
-  headRepo: string;
-  headRefName: string;
-  baseRefName: string;
-  headSha: string;
-  isDraft: boolean;
+export interface PRDiagnostics extends PullRequestRef {
+  /** The PR merged into its base branch. */
   baseEvaluation: MergeEvaluation;
   /** Merging it changes nothing. */
   isNoOp: boolean;
   /** The PR whose branch is this PR's base. */
   stackedOnPR?: number;
+  /** PRs whose commits are all in this one. */
   includesCommitsOfPRs: number[];
+  /** PRs after which this one changes nothing. */
   subsumedByPRs: number[];
+  /** PRs that give exactly the same result. */
   identicalTreePRs: number[];
   /** Null when there was no time to count them. */
   commitsBehindBase: number | null;
@@ -78,7 +73,7 @@ export type SkipReason =
   | 'timeout'
   /** Git failed when merging it, alone or with another PR. */
   | 'evaluation_error'
-  /** Not compared with all the others, or left out of the trains. */
+  /** Not compared with all the others, left out of the trains, or without some of its labels. */
   | 'time_budget_exceeded'
   /** It changes more files than the maximum, so it was not compared with the others. */
   | 'mega_pr'
@@ -88,7 +83,9 @@ export type PairStatus =
   | {
       state: 'evaluated';
       evaluation: MergeEvaluation;
-      /** Set when every conflicting file matches `ignoreHotFiles`. */
+      /** The conflict disappears if `prB` lands first. */
+      onlyInThisOrder?: true;
+      /** Every conflicting file matches `ignoreHotFiles`. */
       onlyIgnoredFiles?: true;
     }
   | { state: 'skipped'; reason: 'time_budget_exceeded' | 'mega_pr' };
@@ -101,8 +98,6 @@ export interface PairRecord {
 }
 
 export interface MergeTrainCandidate {
-  /** Deterministic hash of orderedPrNumbers, e.g. 'train-a1b2c3d4'. */
-  groupId: string;
   /** Merged one after another in this order without conflicts. */
   orderedPrNumbers: number[];
   combinedTreeOid: string;
@@ -123,7 +118,7 @@ export interface BaseBranchReport {
   pairMatrix: PairRecord[];
   prunedPairCount: number;
   mergeTrains: MergeTrainCandidate[];
-  /** True when something could not be evaluated; `skippedPRs` says what. */
+  /** True when something could not be evaluated: `skippedPRs` says what. */
   partial: boolean;
   skippedPRs: SkippedPr[];
 }
@@ -136,6 +131,7 @@ export interface TriageReport {
   effectiveGitConfig: Record<string, string>;
   mergeMethod: MergeMethod;
   executionTimeMs: number;
+  /** True when something could not be evaluated: `skippedPRs` says what. */
   partial: boolean;
   skippedPRs: SkippedPr[];
   /** Things the reader should know before trusting the report. */

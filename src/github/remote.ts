@@ -1,12 +1,12 @@
 import type { GitExecResult, GitRunner } from '../core/git-runner.js';
-import { parseRemoteUrl, type RepoSlug } from './repository.js';
+import { hidePassword } from './repository.js';
 
 /** Upper bound for one download, so that a connection that never answers cannot hang the run. */
 const NETWORK_TIMEOUT_MS = 5 * 60_000;
 /** Keeps command lines below the limit of Windows. */
 const REFS_PER_COMMAND = 500;
 
-/** The remote of the user's clone. It is only read from: no ref, tag or FETCH_HEAD is ever written. */
+/** The remote of the user's clone. Reading from it does not write anything in the clone; only `unshallow` does. */
 export class GitRemote {
   constructor(
     private readonly runner: GitRunner,
@@ -15,11 +15,10 @@ export class GitRemote {
     if (!/^[^-\s][^\s]*$/.test(name)) throw new Error(`Invalid git remote name: "${name}"`);
   }
 
-  /** The repository it points to, or null when that cannot be told from its URL. */
-  public async repository(): Promise<(RepoSlug & { host: string }) | null> {
+  public async url(): Promise<string> {
     const res = await this.runner.exec(['remote', 'get-url', this.name]);
     if (res.exitCode !== 0) throw new Error(`This clone has no remote called "${this.name}"`);
-    return parseRemoteUrl(res.stdout);
+    return res.stdout.trim();
   }
 
   /** Current commit of each branch. Branches that do not exist are missing from the result. */
@@ -53,10 +52,13 @@ export class GitRemote {
   }
 
   public async isShallow(): Promise<boolean> {
-    return (await this.runner.exec(['rev-parse', '--is-shallow-repository'])).stdout.trim() === 'true';
+    return (await this.runner.read(['rev-parse', '--is-shallow-repository'])).trim() === 'true';
   }
 
-  /** Completes the history of a shallow CI checkout. This does change the clone: never do it unasked. */
+  /**
+   * Completes the history of a shallow CI checkout, without the content of the old files. This does change the
+   * clone: never do it unasked.
+   */
   public async unshallow(): Promise<void> {
     const res = await this.runner.exec(['fetch', '--unshallow', '--filter=blob:none', '--', this.name], {
       inUserClone: true,
@@ -83,7 +85,8 @@ export class GitRemote {
 
   private check(res: GitExecResult, action: string): void {
     if (res.exitCode !== 0) {
-      throw new Error(`Could not ${action} from "${this.name}" (exit ${res.exitCode}): ${res.stderr.trim()}`);
+      const detail = hidePassword(res.stderr.trim());
+      throw new Error(`Could not ${action} from "${this.name}" (exit ${res.exitCode}): ${detail}`);
     }
   }
 }

@@ -78,7 +78,7 @@ describe('the Action', () => {
     expect(log.join('\n')).not.toContain('::error::');
 
     const blocked = await check([1]);
-    expect(blocked).toMatchObject({ exitCode: 1, outputs: { verdict: 'blocked', 'can-enqueue': 'false', 'cross-conflicts': '1' } });
+    expect(blocked).toMatchObject({ exitCode: 1, outputs: { verdict: 'blocked', 'can-enqueue': 'false', 'total-prs': '2', 'cross-conflicts': '1' } });
     expect(blocked.summary).toContain('💥 Blocked');
     expect(log.at(-1)).toBe('::error::PR #2 is not ready for the merge queue: Conflicts with queued PR #1 (position 1) in app.ts');
 
@@ -95,6 +95,40 @@ describe('the Action', () => {
 
     const markers = project.comments[1].map((comment) => comment.body.split('\n')[0]);
     expect(markers).toEqual([COMMENT_MARKERS.analyze, COMMENT_MARKERS['check-queue']]);
+  });
+
+  it('writes only where it was asked to, in the server of GitHub Enterprise when there is one', async () => {
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    const fetch = vi.fn(project.fetch);
+    const inputs = { INPUT_WRITE_SUMMARY: 'false', INPUT_POST_COMMENT: 'true', INPUT_COMMENT_PR_NUMBER: '1' };
+    const urls = { GITHUB_GRAPHQL_URL: 'https://git.example.com/api/graphql', GITHUB_API_URL: 'https://git.example.com/api/v3' };
+
+    const { summary } = await run({ ...inputs, ...urls }, fetch);
+
+    expect(summary).toBe('');
+    expect(fetch.mock.calls.map(([url]) => String(url).split('/repos/')[0])).toEqual([urls.GITHUB_GRAPHQL_URL, urls.GITHUB_API_URL, urls.GITHUB_API_URL]);
+  });
+
+  it('ends the step with its exit code, or with 2 and the reason when something is wrong', async () => {
+    project.openPr(1, { state: 'CLOSED', files: { 'app.ts': text({ 2: 'one' }) } });
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    vi.stubGlobal('fetch', project.fetch);
+    const start = async (inputs: Record<string, string>) => {
+      for (const [name, value] of Object.entries(inputs)) vi.stubEnv(name, value);
+      vi.resetModules();
+      await import('../src/action/index.js');
+      return process.exitCode;
+    };
+    try {
+      expect(await start({ ...(env as Record<string, string>), INPUT_MODE: 'check-queue', INPUT_PR_NUMBER: '1' })).toBe(1);
+      expect(await start({ INPUT_PR_NUMBER: '' })).toBe(2);
+      expect(stdout).toHaveBeenLastCalledWith('::error::The mode "check-queue" needs "pr-number"\n');
+    } finally {
+      process.exitCode = undefined;
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      stdout.mockRestore();
+    }
   });
 
   it('does not fail when it cannot comment, as in the PRs that come from a fork', async () => {
@@ -119,9 +153,11 @@ describe('the Action', () => {
     expect(log.join('\n').replace(between, '')).not.toContain('evil');
   });
 
-  it('cuts the comment to the size that GitHub accepts', async () => {
-    for (let n = 1; n <= 8; n++) project.openPr(n, { title: 'x'.repeat(10_000), files: { [`${n}.ts`]: `${n}\n` } });
-    await run({ INPUT_POST_COMMENT: 'true', INPUT_COMMENT_PR_NUMBER: '1' });
+  it('cuts the comment and the summary to the sizes that GitHub accepts', async () => {
+    for (let n = 1; n <= 8; n++) project.openPr(n, { title: 'ñ'.repeat(100_000), files: { [`${n}.ts`]: `${n}\n` } });
+    const { summary } = await run({ INPUT_POST_COMMENT: 'true', INPUT_COMMENT_PR_NUMBER: '1' });
+    expect(Buffer.byteLength(summary)).toBeGreaterThan(900_000);
+    expect(Buffer.byteLength(summary)).toBeLessThanOrEqual(1024 * 1024);
 
     const [{ body }] = project.comments[1];
     expect(body.length).toBeLessThanOrEqual(65_536);
@@ -147,6 +183,17 @@ describe('the inputs', () => {
     expect([...read].filter((key) => key.startsWith('INPUT_')).sort()).toEqual(passed.map(([, variable]) => variable).sort());
   });
 
+  it('have in action.yml the defaults that a queue check needs', () => {
+    const defaults = [...ACTION_YML.matchAll(/^ {2}([a-z-]+):\n.*\n {4}default: '(.*)'$/gm)];
+    const env = Object.fromEntries(defaults.map(([, name, value]) => [`INPUT_${name.replaceAll('-', '_').toUpperCase()}`, value]));
+    expect(readInputs({ ...env, ...required, INPUT_MODE: 'check-queue', INPUT_PR_NUMBER: '1' })).toMatchObject({
+      failOnBlocked: true,
+      writeSummary: true,
+      commentOn: undefined,
+      options: { baseRef: undefined, mergeMethod: undefined, timeBudgetMs: 300_000 },
+    });
+  });
+
   it('reach the analysis', () => {
     const inputs = {
       ...required,
@@ -166,8 +213,7 @@ describe('the inputs', () => {
       writeSummary: false,
       commentOn: undefined,
       options: {
-        owner: 'acme',
-        repo: 'shop',
+        repository: { owner: 'acme', repo: 'shop' },
         token: 't',
         graphqlUrl: 'https://git.example.com/api/graphql',
         repoDir: path.resolve('repo'),
@@ -207,5 +253,7 @@ describe('the inputs', () => {
 
     const written = fs.readFileSync(output, 'utf8').match(/^[a-z-]+(?==)/gm)!;
     expect([...new Set(written)].sort()).toEqual(declared);
+    const given = [...ACTION_YML.matchAll(/^ {2}([a-z-]+):\n.*\n {4}value: \$\{\{ steps\.triage\.outputs\.\1 \}\}$/gm)];
+    expect(given.map(([, name]) => name).sort()).toEqual(declared);
   });
 });

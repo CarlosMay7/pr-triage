@@ -23,7 +23,12 @@ export function parseRemoteUrl(remoteUrl: string): (RepoSlug & { host: string })
   return slug && { ...slug, host: match[1].toLowerCase() };
 }
 
-/** False for the full host name of another service. `github-work` can be an alias in ~/.ssh/config. */
+/** Hides the user and password of the URLs of a text. */
+export function hidePassword(text: string): string {
+  return text.replace(/\/\/[^/@\s]+@/g, '//***@');
+}
+
+/** False for the full host name of another service. `github-work` and `github.com-work` are aliases of ~/.ssh/config. */
 export function mayBeGitHub(host: string): boolean {
-  return !host.includes('.') || host === 'github.com' || host.endsWith('.github.com');
+  return !host.includes('.') || /(^|\.)github\.com(-.+)?$/.test(host);
 }

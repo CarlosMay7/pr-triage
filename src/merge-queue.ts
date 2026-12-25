@@ -1,24 +1,20 @@
 import { BatchMergeCoordinator } from './core/batch-merge.js';
 import { Budget } from './core/budget.js';
 import { conflictFiles, describeFailure, isInconclusive, listFiles } from './core/evaluation.js';
-import { landPullRequest, REBASE_WARNING } from './core/landing.js';
-import type { GitHubClient } from './github/api.js';
+import { landPullRequest } from './core/landing.js';
 import { fetchMergeQueue } from './github/merge-queue.js';
 import { fetchPullRequest } from './github/pull-requests.js';
-import { withTriageSession, type SessionOptions } from './session.js';
-import { DEFAULT_TIME_BUDGET_MS } from './triage.js';
+import { DEFAULT_TIME_BUDGET_MS, REBASE_WARNING, withTriageSession, type SessionOptions } from './session.js';
 import type { MergeEvaluation, MergeMethod, PullRequestRef } from './types.js';
 import { readToolVersion } from './version.js';
 
-export interface CheckMergeQueueOptions extends SessionOptions, GitHubClient {
+export interface CheckMergeQueueOptions extends SessionOptions {
   /** PR that wants to enter the queue. */
   prNumber: number;
   /** Branch whose queue is checked (defaults to the PR's base). */
   baseRef?: string;
   /** Defaults to the method configured in the queue. */
   mergeMethod?: MergeMethod;
-  /** Time for the merges, in milliseconds. Downloads are not included. */
-  timeBudgetMs?: number;
 }
 
 export interface QueueEntryCheck {
@@ -60,7 +56,7 @@ export interface MergeQueueCheckReport {
   queueEntries: QueueEntryCheck[];
   /** The candidate merged into the branch. */
   baseEvaluation: MergeEvaluation;
-  /** The candidate merged after the queue. Null when it conflicts with the branch or nothing is ahead of it. */
+  /** The candidate merged after the queue. Null when there was no need to, or no way: see the other two. */
   queueEvaluation: MergeEvaluation | null;
 }
 
@@ -77,26 +73,28 @@ interface QueueStep {
 export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): Promise<MergeQueueCheckReport> {
   const startTime = Date.now();
 
-  return withTriageSession(options, async ({ runner, sandbox, gitVersion, load }) => {
-    const { pr: requested, state } = await fetchPullRequest(options, options.prNumber);
+  return withTriageSession(options, async ({ runner, sandbox, gitVersion, repository, load }) => {
+    const github = { ...options, ...repository };
+    const repo = `${repository.owner}/${repository.repo}`;
+    const { pr: requested, state } = await fetchPullRequest(github, options.prNumber);
     const branch = options.baseRef?.trim() || requested.baseRefName;
-    const queue = await fetchMergeQueue(options, branch);
+    const queue = await fetchMergeQueue(github, branch);
     const mergeMethod = options.mergeMethod ?? queue?.mergeMethod ?? 'merge';
 
     // What is behind the candidate lands after it, and will have to adapt to it
     const entries = queue?.entries ?? [];
-    const ownIndex = entries.findIndex((entry) => entry.pr.number === requested.number);
+    const ownIndex = entries.findIndex((entry) => entry.pr.prNumber === requested.prNumber);
     const ahead = ownIndex === -1 ? entries : entries.slice(0, ownIndex);
 
     const { prs, bases } = await load([requested, ...ahead.map((entry) => entry.pr)], [branch]);
     const [candidate, ...queued] = prs;
     const base = bases.get(branch);
-    if (!base) throw new Error(`Branch "${branch}" does not exist in ${options.owner}/${options.repo}`);
+    if (!base) throw new Error(`Branch "${branch}" does not exist in ${repo}`);
 
     const budget = new Budget(options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
     const coordinator = new BatchMergeCoordinator({ sandbox });
     const mergeAfter = async (ours: string, pr: PullRequestRef): Promise<MergeEvaluation> => {
-      const labels: [string, string] = [ours === base.sha ? branch : 'the queue', `#${pr.number} (${pr.headRefName})`];
+      const labels: [string, string] = [ours === base.sha ? branch : 'the queue', `#${pr.prNumber} (${pr.headRefName})`];
       const task = { id: 'merge', ours, theirs: pr.headSha, labels };
       return (await coordinator.evaluateBatch([task], budget.phaseDeadline(1))).get('merge')!;
     };
@@ -104,12 +102,12 @@ export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): P
     const blocked: string[] = [];
     const unknown: string[] = [];
     const warnings = mergeMethod === 'rebase' ? [REBASE_WARNING] : [];
-    if (state !== 'OPEN') blocked.push(`PR #${candidate.number} is ${state.toLowerCase()}`);
-    if (candidate.draft) {
-      warnings.push(`PR #${candidate.number} is a draft: GitHub will not queue it until it is ready for review.`);
+    if (state !== 'OPEN') blocked.push(`PR #${candidate.prNumber} is ${state.toLowerCase()}`);
+    if (candidate.isDraft) {
+      warnings.push(`PR #${candidate.prNumber} is a draft: GitHub will not queue it until it is ready for review.`);
     }
     if (branch !== candidate.baseRefName) {
-      warnings.push(`PR #${candidate.number} targets "${candidate.baseRefName}", but it was checked against "${branch}".`);
+      warnings.push(`PR #${candidate.prNumber} targets "${candidate.baseRefName}", but it was checked against "${branch}".`);
     }
 
     // 1. The candidate alone
@@ -131,7 +129,7 @@ export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): P
       const entry: QueueEntryCheck = {
         position,
         state: entryState,
-        prNumber: pr.number,
+        prNumber: pr.prNumber,
         title: pr.title,
         headSha: pr.headSha,
         evaluation,
@@ -140,20 +138,20 @@ export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): P
       queueEntries.push(entry);
       if (evaluation.status === 'conflict') {
         warnings.push(
-          `Queued PR #${pr.number} (position ${position}) conflicts with what is ahead of it: ` +
+          `Queued PR #${pr.prNumber} (position ${position}) conflicts with what is ahead of it: ` +
             'GitHub will take it out of the queue, so it was left out.'
         );
         continue;
       }
       if (evaluation.status !== 'clean') {
-        unknown.push(`Queued PR #${pr.number} (position ${position}) was not taken into account: ${describeFailure(evaluation)}`);
+        unknown.push(`Queued PR #${pr.prNumber} (position ${position}) was not taken into account: ${describeFailure(evaluation)}`);
         continue;
       }
       tip = await landPullRequest(runner, mergeMethod, {
         onto: tip,
         head: pr.headSha,
         treeOid: evaluation.treeOid,
-        prNumber: pr.number,
+        prNumber: pr.prNumber,
       });
       steps.push({ commit: tip, entry });
     }
@@ -175,7 +173,7 @@ export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): P
     }
 
     return {
-      repo: `${options.owner}/${options.repo}`,
+      repo,
       branch,
       baseSha: base.sha,
       toolVersion: readToolVersion(),
@@ -209,12 +207,12 @@ async function findCulprits(
     steps.map(({ commit }) => ({ id: commit, ours: commit, theirs: candidate.headSha })),
     budget.phaseDeadline(1)
   );
-  let known: string[] = [];
+  /** Undefined after a merge without a result: the next PR must not be blamed for what that one brought in. */
+  let known: string[] | undefined = [];
   for (const { commit, entry } of steps) {
     const evaluation = evaluations.get(commit)!;
-    if (evaluation.status !== 'clean' && evaluation.status !== 'conflict') continue;
-    const files = conflictFiles(evaluation);
-    entry.conflictsWithCandidate = files.filter((file) => !known.includes(file));
+    const files = isInconclusive(evaluation) ? undefined : conflictFiles(evaluation);
+    if (known && files) entry.conflictsWithCandidate = files.filter((file) => !known!.includes(file));
     known = files;
   }
 }

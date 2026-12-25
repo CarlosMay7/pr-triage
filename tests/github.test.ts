@@ -3,7 +3,7 @@ import { queryGitHub, readAllPages, requestGitHub } from '../src/github/api.js';
 import { upsertComment } from '../src/github/comments.js';
 import { fetchMergeQueue } from '../src/github/merge-queue.js';
 import { fetchOpenPullRequests, fetchPullRequest } from '../src/github/pull-requests.js';
-import { mayBeGitHub, parseRemoteUrl } from '../src/github/repository.js';
+import { hidePassword, mayBeGitHub, parseRemoteUrl } from '../src/github/repository.js';
 import { fakeGitHub, type FakePullRequest } from './helpers/fake-github.js';
 
 describe('requests to GitHub', () => {
@@ -45,6 +45,12 @@ describe('requests to GitHub', () => {
     expect(await send([new Response('Bad credentials', { status: 401 })])).toMatchObject({ attempts: 1 });
   });
 
+  it('have a time limit', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response('ok'));
+    await requestGitHub({ token: 't', fetch }, 'https://api.github.com/x', { method: 'GET' });
+    expect(fetch.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it('wait for the rate limit, unless it is too long', async () => {
     expect(await send([limited({ 'retry-after': '7' }), new Response('ok')])).toEqual({ result: 200, attempts: 2, waits: [7000] });
     const inAnHour = { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': `${Math.floor(Date.now() / 1000) + 3600}` };
@@ -82,8 +88,8 @@ describe('pull requests', () => {
     comments: {},
     pullRequests: [
       pr(1),
-      pr(2, { author: null, headRepo: null }),
-      pr(3, { headRepo: 'someone/shop', isDraft: true }),
+      pr(2, { author: null, isFromFork: true }),
+      pr(3, { isDraft: true, updatedAt: '2026-01-02T00:00:00Z' }),
       pr(4, { baseRefName: 'next' }),
       pr(5, { baseRefName: 'old' }),
       pr(6, { state: 'CLOSED' }),
@@ -91,39 +97,47 @@ describe('pull requests', () => {
     queues: { main: { prs: [3, 1], mergeMethod: 'SQUASH' as const } },
   };
   const github = { ...repository, token: 't', fetch: fakeGitHub(repository) };
-  const numbers = async (baseRefs?: string[]) => (await fetchOpenPullRequests(github, baseRefs)).map((p) => p.number);
+  const numbers = async (baseRefs?: string[]) => (await fetchOpenPullRequests(github, baseRefs)).map((p) => p.prNumber);
 
-  it('are read from all the pages, and filtered by base branch', async () => {
-    expect(await numbers()).toEqual([1, 2, 3, 4, 5]);
+  it('are read from all the pages, filtered by base branch, and the last ones to be updated go first', async () => {
+    expect(await numbers()).toEqual([3, 1, 2, 4, 5]);
     expect(await numbers(['next'])).toEqual([4]);
-    expect(await numbers(['next', 'main'])).toEqual([1, 2, 3, 4]);
+    expect(await numbers(['next', 'main'])).toEqual([3, 1, 2, 4]);
   });
 
-  it('can come from deleted accounts and forks', async () => {
+  it('can come from forks and deleted accounts', async () => {
     expect((await fetchPullRequest(github, 2)).pr).toEqual({
-      number: 2,
+      prNumber: 2,
       title: 'PR 2',
       author: null,
-      headRepo: 'ex-contributor/<deleted>',
       headRefName: 'branch-2',
       headSha: '2'.repeat(40),
       baseRefName: 'main',
-      draft: false,
-      updatedAt: '2026-01-01T00:00:00Z',
+      isDraft: false,
+      isFromFork: true,
     });
   });
 
   it('are in the order of the merge queue', async () => {
     const queue = await fetchMergeQueue(github, 'main');
     expect(queue?.mergeMethod).toBe('squash');
-    expect(queue?.entries.map((entry) => [entry.position, entry.pr.number, entry.pr.draft])).toEqual([[1, 3, true], [2, 1, false]]);
+    expect(queue?.entries.map((entry) => [entry.position, entry.pr.prNumber, entry.pr.isDraft])).toEqual([[1, 3, true], [2, 1, false]]);
     expect(await fetchMergeQueue(github, 'next')).toBeNull();
   });
 
-  it('give a clear error when the repository cannot be read', async () => {
-    const other = { ...github, repo: 'typo' };
-    await expect(fetchOpenPullRequests(other)).rejects.toThrow('"acme/typo" not found, or the token cannot read it');
-    await expect(fetchMergeQueue(other, 'main')).rejects.toThrow('"acme/typo" not found');
+  it('are never taken from an incomplete queue, which would give a green light', async () => {
+    const answer = (mergeQueue: object) => ({ ...github, fetch: async () => Response.json({ data: { repository: { mergeQueue } } }) });
+    const entries = { nodes: [{ position: 1, state: 'QUEUED', pullRequest: null }], pageInfo: { hasNextPage: false } };
+    await expect(fetchMergeQueue(answer({ entries }), 'main')).rejects.toThrow('which PR is in position 1');
+    await expect(fetchMergeQueue(answer({ entries: null }), 'main')).rejects.toThrow('what is in the merge queue of "main"');
+  });
+
+  it('give a clear error when they cannot be read', async () => {
+    const hint = ' (it does not exist, or the token cannot read it)';
+    await expect(fetchOpenPullRequests({ ...github, repo: 'typo' })).rejects.toThrow(
+      `Could not resolve to a Repository with the name 'acme/typo'.${hint}`
+    );
+    await expect(fetchPullRequest(github, 99)).rejects.toThrow(`Could not resolve to a PullRequest with the number of 99.${hint}`);
   });
 });
 
@@ -143,6 +157,15 @@ describe('the comment with the report', () => {
     expect(comments[7].at(-1)!.body).toBe('<!-- marker -->\nsecond');
     expect(comments[7][0]).toEqual({ id: 1, body: '> <!-- marker -->\nWhat is this?' });
   });
+
+  it('is not created twice when the answer is lost', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) =>
+      init?.method === 'POST' ? new Response('', { status: 502 }) : Response.json([])
+    );
+    const github = { owner: 'acme', repo: 'shop', token: 't', fetch };
+    await expect(upsertComment(github, { issue: 7, marker: '<!-- marker -->', body: 'x' })).rejects.toThrow('502');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('the URL of a remote', () => {
@@ -152,6 +175,7 @@ describe('the URL of a remote', () => {
     ['git@github.com:acme/shop.git', 'github.com'],
     ['ssh://git@ssh.github.com:443/acme/shop.git', 'ssh.github.com'],
     ['github-work:acme/shop', 'github-work'],
+    ['git@github.com-work:acme/shop.git', 'github.com-work'],
     ['https://git.example.com/acme/shop', 'git.example.com'],
   ])('%s', (url, host) => {
     expect(parseRemoteUrl(url)).toEqual({ host, owner: 'acme', repo: 'shop' });
@@ -162,8 +186,13 @@ describe('the URL of a remote', () => {
     (url) => expect(parseRemoteUrl(url)).toBeNull()
   );
 
+  it('can be shown without its password', () => {
+    expect(hidePassword('from https://user:s3cret@github.com/a/b and https://x@h/c')).toBe('from https://***@github.com/a/b and https://***@h/c');
+  });
+
   it('tells apart GitHub from other services', () => {
-    expect(['github.com', 'ssh.github.com', 'github-work'].map(mayBeGitHub)).toEqual([true, true, true]);
-    expect(['gitlab.com', 'git.example.com', 'github.com.evil.example'].map(mayBeGitHub)).toEqual([false, false, false]);
+    const [yes, no] = [['github.com', 'ssh.github.com', 'github-work', 'github.com-work'], ['gitlab.com', 'git.example.com', 'github.com.evil.example', 'mygithub.com']];
+    expect(yes.filter((host) => !mayBeGitHub(host))).toEqual([]);
+    expect(no.filter(mayBeGitHub)).toEqual([]);
   });
 });

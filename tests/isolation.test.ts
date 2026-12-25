@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { GitRunner } from '../src/core/git-runner.js';
+import { GitSandbox } from '../src/core/git-sandbox.js';
 import { withTriageSession } from '../src/session.js';
 import type { TriageReport } from '../src/types.js';
 import { git, pairResults, Project, trainsOf } from './helpers/project.js';
@@ -23,7 +25,8 @@ function results({ reportsByBase: { main } }: TriageReport) {
 describe('the clone of the user', () => {
   it('is not modified in any way', async () => {
     using project = new Project({ 'app.ts': text() });
-    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    // With gc.auto=1, git starts a gc when there are two loose objects that begin with 17, like these files
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }), 'a.txt': '263\n', 'b.txt': '410\n' } });
     project.openPr(2, { files: { 'app.ts': text({ 2: 'two' }) } });
     project.queues.main = { prs: [1] };
     project.commit('main', { files: { 'new.ts': 'new\n' } });
@@ -31,7 +34,7 @@ describe('the clone of the user', () => {
     git(project.clone, 'config', '--add', 'remote.origin.fetch', '+refs/pull/*/head:refs/remotes/origin/pr/*');
     git(project.clone, 'config', 'remote.origin.tagOpt', '--tags');
     git(project.clone, 'config', 'gc.auto', '1');
-    git(project.clone, 'config', 'maintenance.strategy', 'incremental');
+    git(project.clone, 'config', 'gc.autoDetach', 'false');
     git(project.origin, 'tag', 'v1', 'main');
     const before = snapshot(project.clone);
 
@@ -96,8 +99,53 @@ describe('the clone of the user', () => {
     // The separator of the lists of paths is ';' on Windows, where ':' and '"' cannot be in a name
     const special = path.join(project.dir, process.platform === 'win32' ? "it's; ñ" : `it's: "ñ"`);
     git(project.dir, 'clone', '-q', project.origin, special);
-    git(special, 'worktree', 'add', '-q', '--detach', path.join(project.dir, 'worktree'));
-    expect(results(await project.analyze({ repoDir: path.join(project.dir, 'worktree') }))).toEqual(expected);
+    const worktree = path.join(project.dir, 'worktree');
+    git(special, 'worktree', 'add', '-q', '--detach', worktree);
+    expect(results(await project.analyze({ repoDir: worktree }))).toEqual(expected);
+    // Without its objects, git would download everything again
+    const sandbox = new GitSandbox(worktree);
+    const { exitCode } = await new GitRunner(sandbox).exec(['cat-file', '-e', project.sha('main')]);
+    sandbox.dispose();
+    expect(exitCode).toBe(0);
+  });
+
+  it('can have its submodules, which change how Git merges them', async () => {
+    using project = new Project({ 'app.ts': text() });
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'protocol.file.allow');
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'always');
+    try {
+      using library = new Project({ 'lib.ts': 'v0\n' });
+      const versions = [1, 2, 3].map((n) => library.commit('main', { files: { 'lib.ts': `v${n}\n` } }));
+      const gitmodules = `[submodule "lib"]\n\tpath = lib\n\turl = ${pathToFileURL(library.origin).href}\n`;
+      project.commit('main', { files: { '.gitmodules': gitmodules }, submodules: { lib: versions[0] } });
+      project.openPr(1, { submodules: { lib: versions[1] } });
+      project.openPr(2, { submodules: { lib: versions[2] } });
+      const recursive = path.join(project.dir, 'recursive');
+      git(project.dir, 'clone', '-q', '--recurse-submodules', project.origin, recursive);
+
+      // With its commits at hand, Git would see that one version contains the other one. GitHub does not have them
+      expect(results(await project.analyze({ repoDir: recursive })).pairs).toEqual({ '1-2': 'conflict' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('can be partial: the files that are missing are downloaded, but not into it', async () => {
+    using project = new Project({ 'app.ts': text(), 'lib/a.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 9: 'two' }) } });
+    project.commit('main', { rename: { lib: 'src' } });
+    git(project.origin, 'config', 'uploadpack.allowFilter', 'true');
+    const expected = results(await project.analyze());
+    for (const filter of ['blob:none', 'tree:0']) {
+      const partial = path.join(project.dir, filter.replace(':', '-'));
+      git(project.dir, 'clone', '-q', '--no-checkout', `--filter=${filter}`, pathToFileURL(project.origin).href, partial);
+      const before = snapshot(partial);
+
+      expect(results(await project.analyze({ repoDir: partial }))).toEqual(expected);
+      expect(snapshot(partial)).toEqual(before);
+    }
   });
 
   it('has to be complete: a shallow one is rejected, or completed in CI', async () => {
@@ -111,7 +159,7 @@ describe('the clone of the user', () => {
     const report = await project.analyzeMain({ repoDir: shallow, ciMode: true });
 
     expect(report.diagnostics[0].baseEvaluation.status).toBe('conflict');
-    expect(git(shallow, 'rev-parse', '--is-shallow-repository')).toBe('false');
+    expect(git(shallow, 'rev-list', '--count', 'HEAD')).toBe('2'); // the whole history is in the clone
   });
 
   it('has to be of the repository that is analysed', async () => {
@@ -122,8 +170,10 @@ describe('the clone of the user', () => {
     git(project.clone, 'remote', 'add', 'work', 'https://git.example.com/acme/shop.git');
 
     await expect(project.analyze()).rejects.toThrow('"origin" points to me/shop, not to acme/shop. Use --remote');
-    await expect(project.analyze({ remote: 'work' })).rejects.toThrow('GITHUB_GRAPHQL_URL=https://git.example.com/api/graphql');
+    await expect(project.analyze({ remote: 'work' })).rejects.toThrow('is on git.example.com, not on github.com');
     await expect(project.analyze({ remote: 'nope' })).rejects.toThrow('no remote called "nope"');
+    git(project.clone, 'remote', 'add', 'offline', path.join(project.dir, 'offline.git'));
+    await expect(project.analyze({ remote: 'offline' })).rejects.toThrow('Could not read the branches from "offline"');
     await expect(project.analyze({ remote: '--upload-pack=x' })).rejects.toThrow('Invalid git remote name');
     await expect(project.analyze({ repoDir: project.dir })).rejects.toThrow('Not a git repository');
     expect((await project.analyzeMain({ remote: 'upstream' })).diagnostics).toHaveLength(1);
@@ -134,7 +184,7 @@ describe('the temporary files', () => {
   /** Runs `during` in the middle of an analysis and tells whether the files were there before and after it. */
   async function filesAround(during: () => void): Promise<{ before: boolean; after: boolean; atTheEnd: boolean }> {
     using project = new Project({ 'app.ts': text() });
-    const options = { owner: 'acme', repo: 'shop', repoDir: project.clone };
+    const options = { repository: { owner: 'acme', repo: 'shop' }, token: 't', repoDir: project.clone };
     let temp = '';
     const seen = { before: false, after: true };
     await withTriageSession(options, async ({ sandbox }) => {
@@ -154,14 +204,14 @@ describe('the temporary files', () => {
     expect(await filesAround(fail)).toMatchObject({ before: true, atTheEnd: false });
   });
 
-  it.each(['SIGINT', 'SIGTERM'] as const)('are deleted when %s interrupts the analysis', async (signal) => {
-    const keepAlive = () => undefined;
-    process.on(signal, keepAlive); // without other listeners the signal ends the process, which here is the test runner
+  it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)('are deleted when %s interrupts the analysis, and the process ends', async (signal) => {
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true); // the process is the test runner
     try {
-      const interrupt = () => process.emit(signal, signal);
-      expect(await filesAround(interrupt)).toEqual({ before: true, after: false, atTheEnd: false });
+      expect(await filesAround(() => process.emit(signal, signal))).toEqual({ before: true, after: false, atTheEnd: false });
+      expect(kill.mock.calls).toEqual([[process.pid, signal]]);
+      expect(process.listenerCount(signal)).toBe(0);
     } finally {
-      process.off(signal, keepAlive);
+      kill.mockRestore();
     }
   });
 });

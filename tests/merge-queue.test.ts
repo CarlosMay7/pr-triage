@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { formatMergeQueueConsole } from '../src/formatters/console.js';
+import { breakGit } from './helpers/broken-git.js';
 import { Project } from './helpers/project.js';
 import { text } from './helpers/text.js';
 
 describe('check-queue', () => {
+  afterEach(() => void vi.unstubAllEnvs());
+
   it('is ready when the PR merges after all the queue', async () => {
     using project = new Project({ 'app.ts': text() });
     project.openPr(1, { files: { 'app.ts': text({ 1: 'one' }) } });
@@ -74,6 +79,7 @@ describe('check-queue', () => {
     const report = await project.checkQueue(1);
 
     expect(report).toMatchObject({ verdict: 'ready', queueEnabled: false, queueEntries: [], queueEvaluation: null });
+    expect(formatMergeQueueConsole(report)).toContain('"main" has no merge queue: PR #1 was only checked against the branch.');
   });
 
   it.each([
@@ -83,7 +89,8 @@ describe('check-queue', () => {
     using project = new Project({ 'app.ts': text() });
     const parent = project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
     project.openPr(2, { parents: [parent], files: { 'app.ts': text({ 5: 'one and two' }) } });
-    project.queues.main = { prs: [1], mergeMethod };
+    project.openPr(3, { files: { 'three.ts': 'three\n' } });
+    project.queues.main = { prs: [1, 3], mergeMethod };
 
     const report = await project.checkQueue(2);
     expect(report).toMatchObject({ verdict, mergeMethod: mergeMethod.toLowerCase() });
@@ -133,6 +140,35 @@ describe('check-queue', () => {
     expect(outOfTime).toMatchObject({ verdict: 'unknown', partial: true, baseEvaluation: { status: 'timeout' } });
   });
 
+  it.skipIf(process.platform === 'win32')('does not take for good a merge after the queue that failed', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
+    const candidate = project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }) } });
+    project.queues.main = { prs: [1] };
+    const intoTheBranch = `"${project.sha('main')} "*) ;;`;
+
+    breakGit(project.dir, `${intoTheBranch} *" ${candidate}") kill -9 $$ ;;`);
+    expect(await project.checkQueue(2)).toMatchObject({ verdict: 'unknown', partial: true, baseEvaluation: { status: 'clean' } });
+    vi.unstubAllEnvs();
+
+    // It conflicts with the queue, and then git fails when looking for the PR to blame
+    const once = path.join(project.dir, 'once');
+    breakGit(project.dir, `${intoTheBranch} *" ${candidate}") [ -e '${once}' ] && kill -9 $$; touch '${once}' ;;`);
+    expect(await project.checkQueue(2)).toMatchObject({ verdict: 'blocked', reasons: ['Conflicts with the queue in app.ts'] });
+  });
+
+  it('knows a PR that changes nothing, and one that GitHub cannot merge', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: {} });
+    project.openPr(2, { parents: [], files: { 'orphan.ts': 'orphan\n' } });
+
+    expect(await project.checkQueue(1)).toMatchObject({ verdict: 'ready', candidateIsNoOp: true });
+    expect(await project.checkQueue(2)).toMatchObject({
+      verdict: 'blocked',
+      reasons: ['It could not be merged into "main": the branches share no history'],
+    });
+  });
+
   it('does not accept a PR that is not open, and warns about drafts and other branches', async () => {
     using project = new Project({ 'app.ts': text() });
     project.commit('next', { parents: [project.sha('main')], files: { 'next.ts': 'next\n' } });
@@ -146,6 +182,6 @@ describe('check-queue', () => {
       warnings: [expect.stringContaining('#2 is a draft'), expect.stringContaining('targets "main", but it was checked against "next"')],
     });
     await expect(project.checkQueue(2, { baseRef: 'gone' })).rejects.toThrow('Branch "gone" does not exist in acme/shop');
-    await expect(project.checkQueue(99)).rejects.toThrow('Pull request #99 not found');
+    await expect(project.checkQueue(99)).rejects.toThrow('Could not resolve to a PullRequest with the number of 99');
   });
 });

@@ -2,9 +2,9 @@ import { conflictFiles, describeFailure } from '../core/evaluation.js';
 import type { MergeQueueCheckReport } from '../merge-queue.js';
 import type { BaseBranchReport, SkippedPr, SkipReason } from '../types.js';
 
-export interface PairProblem {
-  prA: number;
-  prB: number;
+export interface PairConflict {
+  /** e.g. '#1 vs #2' */
+  prs: string;
   files: string[];
   categories: string[];
 }
@@ -17,13 +17,13 @@ export interface BaseSummary {
   /** Merges into the base that gave no result. */
   failed: number;
   stale: number;
-  crossConflicts: PairProblem[];
+  crossConflicts: PairConflict[];
   /** Conflicts only in files that match `ignoreHotFiles`. */
-  ignoredConflicts: PairProblem[];
+  ignoredConflicts: PairConflict[];
   failedPairs: Array<{ prA: number; prB: number; reason: string }>;
 }
 
-export function summarize({ diagnostics, pairMatrix }: BaseBranchReport): BaseSummary {
+export function summarize({ diagnostics, pairMatrix }: BaseBranchReport, versus = 'vs'): BaseSummary {
   const summary: BaseSummary = {
     total: diagnostics.length,
     clean: diagnostics.filter((d) => d.baseEvaluation.status === 'clean' && !d.isNoOp).length,
@@ -37,11 +37,12 @@ export function summarize({ diagnostics, pairMatrix }: BaseBranchReport): BaseSu
   };
   for (const { prA, prB, status } of pairMatrix) {
     if (status.state !== 'evaluated') continue;
-    const { evaluation, onlyIgnoredFiles } = status;
+    const { evaluation, onlyIgnoredFiles, onlyInThisOrder } = status;
     if (evaluation.status === 'conflict') {
+      const prs = `#${prA} ${versus} #${prB}${onlyInThisOrder ? ` (only if #${prA} lands first)` : ''}`;
       const categories = [...new Set(evaluation.conflicts.map((c) => c.category))];
       const list = onlyIgnoredFiles ? summary.ignoredConflicts : summary.crossConflicts;
-      list.push({ prA, prB, files: conflictFiles(evaluation), categories });
+      list.push({ prs, files: conflictFiles(evaluation), categories });
     } else if (evaluation.status !== 'clean') {
       summary.failedPairs.push({ prA, prB, reason: describeFailure(evaluation)! });
     }
@@ -52,7 +53,7 @@ export function summarize({ diagnostics, pairMatrix }: BaseBranchReport): BaseSu
 const SKIP_TEXT: Record<SkipReason, string> = {
   timeout: 'merging into the base branch took too long',
   evaluation_error: 'git failed on a merge, so a conflict may be missing',
-  time_budget_exceeded: 'not compared with all the others, or left out of the trains, for lack of time',
+  time_budget_exceeded: 'some comparisons, trains or labels are missing, for lack of time',
   mega_pr: 'not compared with the others, because of the maximum number of files per pull request',
   base_not_found: 'the base branch does not exist',
 };
@@ -66,7 +67,7 @@ export function describeSkipped(skippedPRs: SkippedPr[]): string[] {
 
 /** What the reader of a merge queue check should know besides the verdict. */
 export function describeQueueNotes(report: MergeQueueCheckReport): string[] {
-  const pr = `PR #${report.candidate.number}`;
+  const pr = `PR #${report.candidate.prNumber}`;
   const notes: string[] = [];
   if (!report.queueEnabled) notes.push(`"${report.branch}" has no merge queue: ${pr} was only checked against the branch.`);
   if (report.alreadyInQueue) notes.push(`${pr} is already in the queue: only the pull requests ahead of it count.`);

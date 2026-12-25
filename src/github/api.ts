@@ -72,9 +72,14 @@ export async function queryGitHub<T>(
 ): Promise<T> {
   const url = client.graphqlUrl ?? DEFAULT_GRAPHQL_URL;
   const response = await requestGitHub(client, url, { method: 'POST', body: { query, variables } });
-  const { data, errors } = (await response.json()) as { data?: T; errors?: Array<{ message: string }> };
-  if (errors && errors.length > 0) {
-    throw new Error(`GitHub returned errors: ${errors.map((e) => e.message).join('; ')}`);
+  const { data, errors = [] } = (await response.json()) as {
+    data?: T;
+    errors?: Array<{ message: string; type?: string }>;
+  };
+  if (errors.length > 0) {
+    // GitHub says the same about what does not exist and about what the token cannot read
+    const hint = errors.some((e) => e.type === 'NOT_FOUND') ? ' (it does not exist, or the token cannot read it)' : '';
+    throw new Error(`GitHub returned errors: ${errors.map((e) => e.message).join('; ')}${hint}`);
   }
   if (!data) throw new Error('GitHub returned an empty answer');
   return data;

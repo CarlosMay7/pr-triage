@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 import { EXIT_CODES, main } from './main.js';
 
+function fail(err: Error): void {
+  process.stderr.write(`Error: ${err.message}\n`);
+  process.exitCode = EXIT_CODES.error;
+}
+
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
-  if (err.code !== 'EPIPE') throw err;
-  process.exit(); // the reader closed the pipe, as `| head` does
+  // Not an error when the reader closes the pipe, as `| head` does
+  if (err.code !== 'EPIPE') fail(err);
+  process.exit();
 });
 
 try {
   process.exitCode = await main(process.argv.slice(2));
 } catch (err) {
-  process.stderr.write(`Error: ${(err as Error).message}\n`);
-  process.exitCode = EXIT_CODES.error;
+  fail(err as Error);
 }

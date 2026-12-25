@@ -4,14 +4,17 @@ import type { GitSandbox } from './git-sandbox.js';
 
 const OID_REGEX = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
-/** Fixed identity and date: the same merge always gets the same commit, whoever runs it and whenever. */
+/**
+ * Fixed identity and date, so that the same merge always gets the same commit. The date is in the future because
+ * Git looks for the merge base from the newest commit to the oldest: with an old one it would visit all the history.
+ */
 const SYNTHETIC_COMMIT_ENV: NodeJS.ProcessEnv = {
   GIT_AUTHOR_NAME: 'pr-triage',
   GIT_AUTHOR_EMAIL: 'pr-triage@local',
-  GIT_AUTHOR_DATE: '2000-01-01T00:00:00Z',
+  GIT_AUTHOR_DATE: '2099-01-01T00:00:00Z',
   GIT_COMMITTER_NAME: 'pr-triage',
   GIT_COMMITTER_EMAIL: 'pr-triage@local',
-  GIT_COMMITTER_DATE: '2000-01-01T00:00:00Z',
+  GIT_COMMITTER_DATE: '2099-01-01T00:00:00Z',
 };
 
 export interface GitExecResult {
@@ -37,16 +40,23 @@ export class GitRunner {
 
   /** Returns `git --version` and rejects versions without a usable `merge-tree --stdin`. */
   public async getVersion(): Promise<string> {
-    const { stdout } = await this.exec(['--version']);
-    const match = /git\s+version\s+(\d+)\.(\d+)/i.exec(stdout);
+    const version = (await this.read(['--version'])).trim();
+    const match = /git\s+version\s+(\d+)\.(\d+)/i.exec(version);
     if (!match) {
-      throw new Error(`Unable to parse git version from: "${stdout.trim()}"`);
+      throw new Error(`Unable to parse git version from: "${version}"`);
     }
     const [major, minor] = [Number(match[1]), Number(match[2])];
     if (major < 2 || (major === 2 && minor < 39)) {
       throw new Error(`Git ${major}.${minor} is not supported: pr-triage needs Git 2.39 or later`);
     }
-    return stdout.trim();
+    return version;
+  }
+
+  /** The output of a command that has to work. */
+  public async read(args: string[], options?: GitExecOptions): Promise<string> {
+    const res = await this.exec(args, options);
+    if (res.exitCode !== 0) throw new Error(`git ${args[0]} failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+    return res.stdout;
   }
 
   public exec(args: string[], options: GitExecOptions = {}): Promise<GitExecResult> {
@@ -56,6 +66,9 @@ export class GitRunner {
       const child = spawn('git', args, {
         cwd: this.sandbox.repoDir,
         env: { ...(inUserClone ? process.env : this.sandbox.getEnv()), ...options.env },
+        // Stopping git while it writes to the clone would leave its lock files there
+        signal: inUserClone ? undefined : this.sandbox.signal,
+        killSignal: 'SIGKILL',
       });
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
@@ -106,10 +119,6 @@ export class GitRunner {
     for (const parent of parents) assertOid(parent, 'parent OID');
 
     const args = ['commit-tree', '--no-gpg-sign', treeOid, ...parents.flatMap((p) => ['-p', p]), '-m', message];
-    const res = await this.exec(args, { env: SYNTHETIC_COMMIT_ENV, timeout });
-    if (res.exitCode !== 0) {
-      throw new Error(`git commit-tree failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
-    }
-    return res.stdout.trim();
+    return (await this.read(args, { env: SYNTHETIC_COMMIT_ENV, timeout })).trim();
   }
 }

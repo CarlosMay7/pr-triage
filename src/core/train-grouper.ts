@@ -1,18 +1,8 @@
-import * as crypto from 'node:crypto';
-import type { MergeMethod, MergeTrainCandidate, PairRecord } from '../types.js';
-import type { BatchMergeCoordinator } from './batch-merge.js';
-import { GitTimeoutError, type Budget } from './budget.js';
-import type { GitRunner } from './git-runner.js';
+import type { MergeTrainCandidate, PairRecord } from '../types.js';
+import { GitTimeoutError } from './budget.js';
+import type { AnalysisContext } from './context.js';
 import { landPullRequest } from './landing.js';
-import type { PathProfile } from './pruner.js';
-
-export interface TrainInput {
-  /** PRs that merge cleanly into the base on their own, in the order to try them. */
-  prs: Array<{ number: number; headSha: string; treeOid: string; profile?: PathProfile }>;
-  pairs: PairRecord[];
-  baseSha: string;
-  mergeMethod: MergeMethod;
-}
+import type { LandablePr } from './pairs.js';
 
 interface Train {
   prNumbers: number[];
@@ -27,57 +17,52 @@ interface Train {
  * everything already there: compatible pairs are not enough, because two PRs can empty a directory together
  * where a third one adds a file.
  *
- * PRs left when the time runs out are returned in `unplaced`.
+ * @param prs from the lowest to the highest number, which is the order in which they are tried
  */
 export async function groupIntoTrains(
-  runner: GitRunner,
-  coordinator: BatchMergeCoordinator,
-  budget: Budget,
-  { prs, pairs, baseSha, mergeMethod }: TrainInput
-): Promise<{ trains: MergeTrainCandidate[]; unplaced: number[] }> {
-  const incompatible = new Set<string>();
-  for (const { prA, prB, status } of pairs) {
-    if (status.state === 'skipped' || status.evaluation.status !== 'clean') {
-      incompatible.add(`${prA}-${prB}`).add(`${prB}-${prA}`);
-    }
-  }
+  { base, mergeMethod, runner, coordinator, budget, skipped }: AnalysisContext,
+  prs: LandablePr[],
+  pairs: PairRecord[]
+): Promise<MergeTrainCandidate[]> {
+  // In the order of each pair: a conflict that only happens when the higher number lands first does not matter here
+  const incompatible = new Set(
+    pairs
+      .filter(({ status }) => status.state === 'skipped' || status.evaluation.status !== 'clean')
+      .map(({ prA, prB }) => `${prA}-${prB}`)
+  );
 
   const trains: Train[] = [];
-  let placed = 0;
-  for (const pr of prs) {
-    const files = pr.profile?.changedFiles ?? new Set();
-    const isPlaced = await budget.run(async (timeout) => {
-      const land = (onto: string, treeOid: string) =>
-        landPullRequest(runner, mergeMethod, { onto, head: pr.headSha, treeOid, prNumber: pr.number }, timeout);
+  const place = async ({ diag, treeOid, profile }: LandablePr, timeout: number): Promise<true> => {
+    const files = profile?.changedFiles ?? new Set<string>();
+    const land = (onto: string, tree: string) =>
+      landPullRequest(runner, mergeMethod, { onto, head: diag.headSha, treeOid: tree, prNumber: diag.prNumber }, timeout);
 
-      for (const train of trains) {
-        if (train.prNumbers.some((n) => incompatible.has(`${n}-${pr.number}`))) continue;
-        const step = [{ id: 'step', ours: train.tip, theirs: pr.headSha }];
-        // A share of the time, so that one slow merge cannot use it all
-        const result = (await coordinator.evaluateBatch(step, budget.phaseDeadline(0.25))).get('step')!;
-        if (budget.exceeded()) throw new GitTimeoutError('No time left to build the trains');
-        if (result.status !== 'clean') continue;
-        train.tip = await land(train.tip, result.treeOid);
-        train.treeOid = result.treeOid;
-        train.prNumbers.push(pr.number);
-        for (const file of files) train.files.add(file);
-        return true;
-      }
-      const tip = await land(baseSha, pr.treeOid);
-      trains.push({ prNumbers: [pr.number], tip, treeOid: pr.treeOid, files: new Set(files) });
+    for (const train of trains) {
+      if (train.prNumbers.some((n) => incompatible.has(`${n}-${diag.prNumber}`))) continue;
+      const step = [{ id: 'step', ours: train.tip, theirs: diag.headSha }];
+      // A share of the time, so that one slow merge cannot use it all
+      const result = (await coordinator.evaluateBatch(step, budget.phaseDeadline(0.25))).get('step')!;
+      if (budget.exceeded()) throw new GitTimeoutError('No time left to build the trains');
+      if (result.status !== 'clean') continue;
+      train.tip = await land(train.tip, result.treeOid);
+      train.treeOid = result.treeOid;
+      train.prNumbers.push(diag.prNumber);
+      train.files = train.files.union(files);
       return true;
-    });
-    if (!isPlaced) break;
-    placed += 1;
-  }
-
-  return {
-    trains: trains.map((train) => ({
-      groupId: `train-${crypto.createHash('sha256').update(train.prNumbers.join(',')).digest('hex').slice(0, 8)}`,
-      orderedPrNumbers: train.prNumbers,
-      combinedTreeOid: train.treeOid,
-      touchedFilesCount: train.files.size,
-    })),
-    unplaced: prs.slice(placed).map((pr) => pr.number),
+    }
+    const tip = await land(base.sha, treeOid);
+    trains.push({ prNumbers: [diag.prNumber], tip, treeOid, files });
+    return true;
   };
+
+  for (const [i, pr] of prs.entries()) {
+    if (await budget.run((timeout) => place(pr, timeout))) continue;
+    skipped.add('time_budget_exceeded', ...prs.slice(i).map(({ diag }) => diag.prNumber));
+    break;
+  }
+  return trains.map((train) => ({
+    orderedPrNumbers: train.prNumbers,
+    combinedTreeOid: train.treeOid,
+    touchedFilesCount: train.files.size,
+  }));
 }

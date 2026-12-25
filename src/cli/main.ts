@@ -2,27 +2,27 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
+import { DEFAULT_MAX_FILES_PER_PR, DEFAULT_STALE_THRESHOLD } from '../core/analyzer.js';
 import { formatMergeQueueConsole, formatTriageConsole } from '../formatters/console.js';
 import { formatMergeQueueMarkdown, formatTriageMarkdown } from '../formatters/markdown.js';
-import { parseRemoteUrl, type RepoSlug } from '../github/repository.js';
+import { DEFAULT_GRAPHQL_URL } from '../github/api.js';
 import { checkAgainstMergeQueue, type CheckMergeQueueOptions, type QueueVerdict } from '../merge-queue.js';
 import { MERGE_METHODS, readChoice, readInteger, readList, readRepo } from '../options.js';
+import { DEFAULT_TIME_BUDGET_MS } from '../session.js';
 import { runTriage, type RunTriageOptions } from '../triage.js';
 import { readToolVersion } from '../version.js';
 
 const FORMATS = ['console', 'markdown', 'json'] as const;
-export type OutputFormat = (typeof FORMATS)[number];
+type OutputFormat = (typeof FORMATS)[number];
 
 interface CommonArgs {
-  /** Read from the remote when it is missing. */
-  slug?: RepoSlug;
   token?: string;
   format: OutputFormat;
   output?: string;
 }
 
 /** What `main` adds by itself. */
-type Resolved = 'owner' | 'repo' | 'token' | 'graphqlUrl' | 'fetch';
+type Resolved = 'token' | 'graphqlUrl' | 'fetch';
 
 export type CliCommand =
   | { kind: 'help' }
@@ -48,17 +48,19 @@ Options:
                              analyze accepts several, repeated or separated by commas
   --merge-method <method>    How the pull requests will be merged: merge | squash | rebase
                              (default: merge; check-queue: the one of the queue)
-  --time-budget <ms>         Time limit for the merges, without the downloads (default: 60000)
+  --time-budget <ms>         Time limit for the merges (default: ${DEFAULT_TIME_BUDGET_MS}). In a partial clone it
+                             includes the download of the files that they need
   --format <format>          console | markdown | json (default: console)
   --output <file>            Write the report to a file
   --cwd <dir>                Directory of the clone (default: the current one)
-  --ci                       Complete the history of a shallow clone. This does modify the clone
+  --ci                       Complete the history of a shallow clone, without the content of the old files.
+                             This does modify the clone
   -h, --help                 Show this help
   -v, --version              Show the version
 
 Only for analyze:
-  --stale-threshold <n>      Commits behind the base to mark a pull request as stale (default: 10)
-  --max-files <n>            Do not compare pull requests that change more files (default: 500)
+  --stale-threshold <n>      Commits behind the base to mark a pull request as stale (default: ${DEFAULT_STALE_THRESHOLD})
+  --max-files <n>            Do not compare pull requests that change more files (default: ${DEFAULT_MAX_FILES_PER_PR})
   --ignore-hot-files <glob>  List apart the conflicts that are only in these files. Can be repeated
 
 Only for check-queue:
@@ -69,7 +71,9 @@ Exit codes:
   1  check-queue: the pull request is blocked
   2  Error. check-queue: something could not be evaluated, so there is no verdict
 
-GitHub Enterprise Server: set GITHUB_GRAPHQL_URL to https://<host>/api/graphql.`;
+Environment:
+  GITHUB_GRAPHQL_URL         For GitHub Enterprise Server: https://<host>/api/graphql
+  NODE_USE_ENV_PROXY=1       To reach GitHub through the proxy of HTTPS_PROXY`;
 
 /** Options that make no sense for the other command. */
 const ONLY_FOR = {
@@ -117,12 +121,12 @@ export function parseCliArgs(argv: string[]): CliCommand {
   }
 
   const common: CommonArgs = {
-    slug: values.repo === undefined ? undefined : readRepo('--repo', values.repo),
     token: values.token,
     format: readChoice('--format', values.format, FORMATS) ?? 'console',
     output: values.output,
   };
   const session = {
+    repository: values.repo === undefined ? undefined : readRepo('--repo', values.repo),
     repoDir: path.resolve(values.cwd ?? '.'),
     remote: values.remote,
     ciMode: values.ci,
@@ -150,31 +154,10 @@ export function parseCliArgs(argv: string[]): CliCommand {
   };
 }
 
-/** The repository that a remote points to. */
-function detectRepo(cwd: string, remote = 'origin'): RepoSlug {
-  let url: string;
-  try {
-    url = execFileSync('git', ['remote', 'get-url', '--', remote], {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim();
-  } catch (err) {
-    const detail = String((err as { stderr?: string }).stderr || (err as Error).message).trim();
-    throw new Error(`Could not read the remote "${remote}" in ${cwd}: ${detail}. Use --cwd, --remote or --repo.`);
-  }
-  const slug = parseRemoteUrl(url);
-  if (!slug) {
-    const withoutPassword = url.replace(/\/\/[^/@]+@/, '//***@');
-    throw new Error(`Could not tell the repository from the URL "${withoutPassword}". Use --repo.`);
-  }
-  return slug;
-}
-
 export function resolveToken(
   explicit: string | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-  readGhToken: () => string | undefined = ghToken
+  env: NodeJS.ProcessEnv,
+  readGhToken: () => string | undefined
 ): string {
   const token = explicit?.trim() || env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || readGhToken()?.trim();
   if (!token) {
@@ -183,9 +166,15 @@ export function resolveToken(
   return token;
 }
 
-function ghToken(): string | undefined {
+/** The token that gh has for the server that is going to receive it. */
+function ghToken(graphqlUrl = DEFAULT_GRAPHQL_URL): string | undefined {
+  const host = new URL(graphqlUrl).hostname.replace(/^api\./, '');
   try {
-    return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+    return execFileSync('gh', ['auth', 'token', '--hostname', host], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
   } catch {
     return undefined; // gh is not installed or has no session
   }
@@ -194,21 +183,19 @@ function ghToken(): string | undefined {
 /** Runs the command and returns the exit code. */
 export async function main(argv: string[]): Promise<number> {
   const command = parseCliArgs(argv);
-  if (command.kind === 'help') return print(HELP);
-  if (command.kind === 'version') return print(readToolVersion());
+  if (command.kind === 'help' || command.kind === 'version') {
+    print(command.kind === 'help' ? HELP : readToolVersion());
+    return 0;
+  }
 
-  const { owner, repo } = command.slug ?? detectRepo(command.options.repoDir!, command.options.remote);
-  const github = {
-    owner,
-    repo,
-    token: resolveToken(command.token),
-    graphqlUrl: process.env.GITHUB_GRAPHQL_URL?.trim() || undefined,
-  };
+  const graphqlUrl = process.env.GITHUB_GRAPHQL_URL?.trim() || undefined;
+  const github = { graphqlUrl, token: resolveToken(command.token, process.env, () => ghToken(graphqlUrl)) };
 
   if (command.kind === 'analyze') {
     const report = await runTriage({ ...command.options, ...github });
     const render = { console: formatTriageConsole, markdown: formatTriageMarkdown, json: toJson };
-    return print(render[command.format](report), command.output);
+    print(render[command.format](report), command.output);
+    return 0;
   }
   const report = await checkAgainstMergeQueue({ ...command.options, ...github });
   const render = { console: formatMergeQueueConsole, markdown: formatMergeQueueMarkdown, json: toJson };
@@ -220,13 +207,12 @@ function toJson(report: object): string {
   return JSON.stringify(report, null, 2);
 }
 
-function print(text: string, file?: string): number {
+function print(text: string, file?: string): void {
   if (file === undefined) {
     process.stdout.write(`${text}\n`);
-  } else {
-    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-    fs.writeFileSync(file, `${text}\n`);
-    process.stderr.write(`Report written to ${file}\n`);
+    return;
   }
-  return 0;
+  fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  fs.writeFileSync(file, `${text}\n`);
+  process.stderr.write(`Report written to ${file}\n`);
 }

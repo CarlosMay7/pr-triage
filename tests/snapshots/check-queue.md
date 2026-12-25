@@ -6,7 +6,9 @@
 - Conflicts with queued PR #1 (position 2) in app.ts
 - Queued PR #6 (position 3) was not taken into account: the branches share no history
 
-> `acme/shop` · `main` at `4d6ca6f1` · PR at `c8c2f4ba` · merge method: squash · Git 2.52.0 · 1234 ms · 2026-01-01T00:00:00.000Z
+> `acme/shop` · `main` at `cbc02ab2` · PR at `2d4dd45d` · merge method: squash · Git 2.52.0 · 1234 ms · 2026-01-01T00:00:00.000Z
+
+- ℹ️ PR #2 is a draft: GitHub will not queue it until it is ready for review.
 
 | Step | Result |
 |---|---|

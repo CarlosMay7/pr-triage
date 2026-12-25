@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BatchMergeCoordinator, type MergeTask } from '../../src/core/batch-merge.js';
 import { GitSandbox } from '../../src/core/git-sandbox.js';
+import { breakGit } from '../helpers/broken-git.js';
 import { Project } from '../helpers/project.js';
 import { text } from '../helpers/text.js';
 
@@ -52,24 +53,10 @@ describe('BatchMergeCoordinator', () => {
 
   // The fake git is a shell script
   describe.skipIf(process.platform === 'win32')('when git misbehaves with one commit', () => {
-    /** Puts first in the PATH a git that runs `action` instead of any merge with that commit. */
-    function breakGit(commit: string, action: string): void {
-      const bin = fs.mkdtempSync(path.join(project.dir, 'bin-'));
-      const realPath = process.env.PATH;
-      const script = `#!/bin/sh
-export PATH='${realPath}'
-[ "$1" = merge-tree ] || exec git "$@"
-input=$(cat)
-case "$input" in *${commit}*) ${action} ;; esac
-printf '%s\\n' "$input" | git "$@"
-`;
-      fs.writeFileSync(path.join(bin, 'git'), script, { mode: 0o755 });
-      vi.stubEnv('PATH', `${bin}:${realPath}`);
-    }
-
     it('repeats once a merge that fails, because it can be temporary', async () => {
       const mark = path.join(project.dir, 'already-failed');
-      breakGit(conflicting, `[ -f '${mark}' ] || { touch '${mark}'; echo 'fatal: unable to write file' >&2; exit 128; }`);
+      const failOnce = `[ -f '${mark}' ] || { touch '${mark}'; echo 'fatal: unable to write file' >&2; exit 128; }`;
+      breakGit(project.dir, `*${conflicting}*) ${failOnce} ;;`);
       try {
         const results = await evaluate(tasks(clean, conflicting, clean), { concurrency: 1 });
         expect(results).toEqual(['clean', 'conflict', 'clean']);
@@ -83,11 +70,13 @@ printf '%s\\n' "$input" | git "$@"
       ['hangs', 'exec sleep 20', 'timeout'],
       ['prints something else', 'echo surprise; exit 0', 'error'],
     ])('only that merge is lost: git %s', async (_name, action, status) => {
-      breakGit(unrelated, action);
+      const pid = path.join(project.dir, 'pid');
+      breakGit(project.dir, `*${unrelated}*) echo $$ > '${pid}'; ${action} ;;`);
       try {
         const heads = [clean, conflicting, clean, unrelated, clean, conflicting];
         const results = await evaluate(tasks(...heads), { concurrency: 1, deadline: Date.now() + 4000 });
         expect(results).toEqual(['clean', 'conflict', 'clean', status, 'clean', 'conflict']);
+        expect(() => process.kill(Number(fs.readFileSync(pid, 'utf8')), 0), 'it is still running').toThrow('ESRCH');
       } finally {
         vi.unstubAllEnvs();
       }

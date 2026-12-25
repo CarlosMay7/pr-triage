@@ -30,7 +30,7 @@ export function describeFailure(evaluation: MergeEvaluation): string | undefined
     case 'unrelated_histories':
       return 'the branches share no history';
     case 'missing_objects':
-      return 'part of the history could not be read';
+      return `part of the history could not be read: ${evaluation.stderr.trim().split('\n')[0]}`;
     case 'git_fatal':
       return `git failed: ${evaluation.stderr.trim().split('\n').at(-1)}`;
   }

@@ -5,8 +5,9 @@ import * as path from 'node:path';
 import { formatMergeQueueConsole, formatTriageConsole } from '../formatters/console.js';
 import { formatMergeQueueMarkdown, formatTriageMarkdown } from '../formatters/markdown.js';
 import { summarize } from '../formatters/summary.js';
-import { truncateLines } from '../formatters/text.js';
+import { plain, truncateLines } from '../formatters/text.js';
 import { COMMENT_MAX_LENGTH, upsertComment } from '../github/comments.js';
+import type { RepoSlug } from '../github/repository.js';
 import { checkAgainstMergeQueue, type CheckMergeQueueOptions } from '../merge-queue.js';
 import { MERGE_METHODS, readChoice, readInteger, readList, readRepo } from '../options.js';
 import { runTriage, type RunTriageOptions } from '../triage.js';
@@ -25,8 +26,8 @@ type ActionInputs = {
   /** Pull request or issue to comment on. Undefined when no comment was asked for. */
   commentOn?: number;
 } & (
-  | { mode: 'analyze'; options: RunTriageOptions }
-  | { mode: 'check-queue'; options: CheckMergeQueueOptions; failOnBlocked: boolean }
+  | { mode: 'analyze'; options: RunTriageOptions & { repository: RepoSlug } }
+  | { mode: 'check-queue'; options: CheckMergeQueueOptions & { repository: RepoSlug }; failOnBlocked: boolean }
 );
 
 /** What both modes give to the workflow. */
@@ -61,7 +62,7 @@ export function readInputs(env: NodeJS.ProcessEnv): ActionInputs {
     commentOn: postComment ? commentOn : undefined,
   };
   const session = {
-    ...readRepo('repository', input('repository') ?? env.GITHUB_REPOSITORY ?? ''),
+    repository: readRepo('repository', input('repository') ?? env.GITHUB_REPOSITORY ?? ''),
     token,
     graphqlUrl: env.GITHUB_GRAPHQL_URL,
     repoDir: path.resolve(input('working-directory') ?? '.'),
@@ -92,7 +93,7 @@ export function readInputs(env: NodeJS.ProcessEnv): ActionInputs {
 async function analyze(options: RunTriageOptions): Promise<ActionResult> {
   const report = await runTriage(options);
   const bases = Object.values(report.reportsByBase);
-  const summaries = bases.map(summarize);
+  const summaries = bases.map((base) => summarize(base));
   const total = (values: number[]) => values.reduce((sum, value) => sum + value, 0);
   return {
     report,
@@ -126,7 +127,7 @@ async function checkQueue(options: CheckMergeQueueOptions, failOnBlocked: boolea
     failure:
       isReady || !failOnBlocked
         ? undefined
-        : `PR #${report.candidate.number} is not ready for the merge queue: ${report.reasons.join('; ')}`,
+        : `PR #${report.candidate.prNumber} is not ready for the merge queue: ${plain(report.reasons.join('; '))}`,
   };
 }
 
@@ -170,7 +171,8 @@ export async function runAction({
   if (inputs.commentOn) {
     const marker = COMMENT_MARKERS[inputs.mode];
     const body = truncateLines(result.markdown, COMMENT_MAX_LENGTH - marker.length - 1);
-    const github = { ...inputs.options, fetch };
+    const { repository, token } = inputs.options;
+    const github = { ...repository, token, fetch };
     try {
       await upsertComment(github, { issue: inputs.commentOn, marker, body, apiUrl: env.GITHUB_API_URL });
     } catch (err) {

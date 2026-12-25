@@ -7,7 +7,6 @@ export class GitTimeoutError extends Error {}
 
 /** Wall-clock budget shared by every phase of an analysis. */
 export class Budget {
-  private hit = false;
   private readonly deadlineMs: number;
 
   constructor(
@@ -15,15 +14,6 @@ export class Budget {
     public readonly now: () => number = Date.now
   ) {
     this.deadlineMs = now() + totalMs;
-  }
-
-  /** True once something had to be left out for lack of time. */
-  public get partial(): boolean {
-    return this.hit;
-  }
-
-  public markExceeded(): void {
-    this.hit = true;
   }
 
   public remaining(): number {
@@ -39,17 +29,17 @@ export class Budget {
     return this.now() + this.remaining() * share;
   }
 
-  /** Runs `fn` with the time that is left. Returns undefined, and marks the run partial, if it does not fit. */
+  /**
+   * Runs `fn` with a part of the time that is left, for the same reason. Returns undefined if that is not
+   * enough: the caller has to report what is missing.
+   */
   public async run<T>(fn: (timeoutMs: number) => Promise<T>): Promise<T | undefined> {
-    const timeoutMs = this.remaining();
-    if (timeoutMs > 0) {
-      try {
-        return await fn(timeoutMs);
-      } catch (err) {
-        if (!(err instanceof GitTimeoutError)) throw err;
-      }
+    if (this.exceeded()) return undefined;
+    try {
+      return await fn(this.remaining() / 4);
+    } catch (err) {
+      if (err instanceof GitTimeoutError) return undefined;
+      throw err;
     }
-    this.markExceeded();
-    return undefined;
   }
 }

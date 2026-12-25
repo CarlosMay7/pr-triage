@@ -5,12 +5,11 @@ export interface PullRequestNode {
   number: number;
   title: string;
   author: { login: string } | null;
-  headRepository: { nameWithOwner: string } | null;
-  headRepositoryOwner: { login: string } | null;
   headRefName: string;
   headRefOid: string;
   baseRefName: string;
   isDraft: boolean;
+  isCrossRepository: boolean;
   updatedAt: string;
 }
 
@@ -19,16 +18,16 @@ fragment PrFields on PullRequest {
   number
   title
   author { login }
-  headRepository { nameWithOwner }
-  headRepositoryOwner { login }
   headRefName
   headRefOid
   baseRefName
   isDraft
+  isCrossRepository
   updatedAt
 }`;
 
-export const OPEN_PULL_REQUESTS_QUERY = `
+// Sorted by a date that never changes: a PR that is updated while the pages are read would move to another one
+const OPEN_PULL_REQUESTS_QUERY = `
 query OpenPullRequests($owner: String!, $repo: String!, $after: String, $baseRefName: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(
@@ -36,7 +35,7 @@ query OpenPullRequests($owner: String!, $repo: String!, $after: String, $baseRef
       first: 100
       after: $after
       baseRefName: $baseRefName
-      orderBy: { field: UPDATED_AT, direction: DESC }
+      orderBy: { field: CREATED_AT, direction: DESC }
     ) {
       pageInfo { hasNextPage endCursor }
       nodes { ...PrFields }
@@ -45,7 +44,7 @@ query OpenPullRequests($owner: String!, $repo: String!, $after: String, $baseRef
 }
 ${PR_FIELDS}`;
 
-export const PULL_REQUEST_QUERY = `
+const PULL_REQUEST_QUERY = `
 query PullRequest($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
@@ -58,19 +57,18 @@ ${PR_FIELDS}`;
 
 export function toPullRequestRef(node: PullRequestNode): PullRequestRef {
   return {
-    number: node.number,
+    prNumber: node.number,
     title: node.title,
     author: node.author?.login ?? null,
-    headRepo: node.headRepository?.nameWithOwner ?? `${node.headRepositoryOwner?.login ?? 'unknown'}/<deleted>`,
     headRefName: node.headRefName,
     headSha: node.headRefOid,
     baseRefName: node.baseRefName,
-    draft: node.isDraft,
-    updatedAt: node.updatedAt,
+    isDraft: node.isDraft,
+    isFromFork: node.isCrossRepository,
   };
 }
 
-/** Open PRs, optionally only those that target one of `baseRefs`. */
+/** Open PRs, the last ones to be updated first, and optionally only those that target one of `baseRefs`. */
 export async function fetchOpenPullRequests(
   github: GitHubRepository,
   baseRefs: readonly string[] = []
@@ -89,6 +87,7 @@ export async function fetchOpenPullRequests(
   });
   return nodes
     .filter((node) => baseRefs.length === 0 || baseRefs.includes(node.baseRefName))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .map(toPullRequestRef);
 }
 

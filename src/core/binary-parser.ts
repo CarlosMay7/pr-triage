@@ -1,6 +1,6 @@
 import type { ConflictCategory, ConflictDetail, MergeEvaluation } from '../types.js';
 
-/** Type strings of merge-ort.c (Git 2.40 to 2.52). */
+/** Type strings of merge-ort.c (Git 2.39 to 2.52). */
 const CATEGORY_BY_TYPE = new Map<string, ConflictCategory>([
   ['CONFLICT (contents)', 'content'],
   ['CONFLICT (binary)', 'binary'],
@@ -16,7 +16,7 @@ const CATEGORY_BY_TYPE = new Map<string, ConflictCategory>([
   ['CONFLICT(directory rename unclear split)', 'directory_rename'],
 ]);
 
-export function categorizeConflict(rawType: string): ConflictCategory {
+function categorizeConflict(rawType: string): ConflictCategory {
   return CATEGORY_BY_TYPE.get(rawType) ?? (rawType.startsWith('CONFLICT (submodule') ? 'submodule' : 'unknown');
 }
 
@@ -67,7 +67,7 @@ export function parseMergeTreeBlock(
   for (;;) {
     const count = field();
     if (count === undefined) return null;
-    // Empty ends the record. So does text: Git 2.40-2.44 prints its submodule advice right before the end.
+    // Empty ends the record. So does text: Git 2.39-2.44 prints its submodule advice right before the end.
     if (!/^\d+$/.test(count)) break;
 
     const values: string[] = [];

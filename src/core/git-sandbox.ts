@@ -3,15 +3,19 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-/** Settings pinned to Git's defaults, so that the user's own configuration cannot change a verdict. */
+/** Settings pinned so that the user's own configuration cannot change a verdict, or make Git write to the clone. */
 const PINNED_CONFIG: Readonly<Record<string, string>> = {
   'merge.default': 'text',
   'merge.directoryRenames': 'conflict',
   'merge.renames': 'true',
   'merge.renameLimit': '7000',
   'merge.renormalize': 'false',
+  'attr.tree': '',
   'core.attributesFile': '',
-  'maintenance.auto': 'false', // a fetch must not start a gc in the user's repository
+  'core.fsmonitor': 'false',
+  // What a fetch would do in the clone besides downloading
+  'maintenance.auto': 'false',
+  'fetch.bundleURI': '',
 };
 
 /**
@@ -23,23 +27,25 @@ export class GitSandbox {
   public readonly tempDir: string;
   public readonly config = PINNED_CONFIG;
   /**
-   * Empty working tree for the merges. GitHub ignores .gitattributes, so a file with `merge=union` or with a
-   * custom driver conflicts there even if it merges cleanly in a normal checkout.
+   * Empty working tree for the merges, so that they give the same result as in GitHub, which ignores
+   * .gitattributes (`merge=union`, custom drivers) and does not have the submodules.
    */
   public readonly emptyWorkTree: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly gitDir: string;
-  private disposed = false;
+  private readonly controller = new AbortController();
 
   constructor(repoDir: string) {
     this.repoDir = path.resolve(repoDir);
     const paths = findGitPaths(this.repoDir);
     this.gitDir = paths.gitDir;
-    this.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-triage-'));
+    this.tempDir = fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), 'pr-triage-'));
     const objectsDir = path.join(this.tempDir, 'objects');
     fs.mkdirSync(objectsDir);
     this.emptyWorkTree = path.join(this.tempDir, 'empty');
     fs.mkdirSync(this.emptyWorkTree);
+    // Without this file, Git reads the one of the clone's index or HEAD and opens the submodules that it has
+    fs.writeFileSync(path.join(this.emptyWorkTree, '.gitmodules'), '');
 
     this.env = {
       ...process.env,
@@ -47,8 +53,11 @@ export class GitSandbox {
       GIT_OBJECT_DIRECTORY: objectsDir,
       // Quoted, because the variable is a list and the path may contain its separator
       GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(paths.objectsDir),
+      GIT_INDEX_FILE: path.join(this.tempDir, 'index'), // diff-tree reads it, although it does not need it
       GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_ATTR_NOSYSTEM: '1',
     };
+    delete this.env.GIT_ATTR_SOURCE;
     // Added to the settings that the environment already has: a CI can pass the credentials like this
     let count = Number(process.env.GIT_CONFIG_COUNT ?? 0);
     for (const [key, value] of Object.entries(this.config)) {
@@ -59,8 +68,13 @@ export class GitSandbox {
     this.env.GIT_CONFIG_COUNT = String(count);
   }
 
+  /** Aborted by `dispose`, to stop the git processes that are still running. */
+  public get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
   public getEnv(): NodeJS.ProcessEnv {
-    if (this.disposed) throw new Error('Cannot use disposed GitSandbox');
+    if (this.signal.aborted) throw new Error('Cannot use disposed GitSandbox');
     return this.env;
   }
 
@@ -70,8 +84,8 @@ export class GitSandbox {
   }
 
   public dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.signal.aborted) return;
+    this.controller.abort();
     try {
       fs.rmSync(this.tempDir, { recursive: true, force: true });
     } catch {

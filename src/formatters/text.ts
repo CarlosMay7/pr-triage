@@ -17,14 +17,17 @@ export function plain(text: string): string {
     .trim();
 }
 
-/** For Markdown text: no HTML, links, formatting, table breaks or @mentions. References like #1 still work. */
+/**
+ * For Markdown text: no HTML, links, formatting, table breaks or @mentions. References like #1 still work.
+ * GitHub also makes links of the plain URLs, unless something invisible breaks them.
+ */
 export function markdown(text: string): string {
   return plain(text)
     .replace(/[\\`[\]*_~|]/g, '\\$&')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/@/g, '@\u200b');
+    .replace(/@|:\/\/|\bwww\./gi, '$&\u200b');
 }
 
 /** A Markdown code span, safe inside tables. HTML and mentions do nothing in it. */
@@ -32,8 +35,8 @@ export function code(text: string): string {
   return `\`${plain(text).replace(/`/g, "'").replace(/[\\|]/g, '\\$&')}\``;
 }
 
-export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count} ${count === 1 ? one : many}`;
+export function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
 /** Keeps the whole lines that fit in `limit`, measured with `size`. */

@@ -1,10 +1,6 @@
 import type { MergeMethod } from '../types.js';
 import type { GitRunner } from './git-runner.js';
 
-export const REBASE_WARNING =
-  'Rebase is checked as a merge. GitHub also needs to replay the commits of each pull request one by one, and that ' +
-  'can conflict even when the merge does not: the page of the pull request says so.';
-
 /**
  * Records a clean merge as the commit GitHub would create, so that the next merge sees the same history.
  *
