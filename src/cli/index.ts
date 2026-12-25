@@ -6,12 +6,8 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { ConsoleFormatter } from '../formatters/console.js';
 import { MarkdownFormatter } from '../formatters/markdown.js';
-import {
-  checkAgainstMergeQueue,
-  formatMergeQueueConsole,
-  formatMergeQueueMarkdown,
-  type MergeQueueCheckReport,
-} from '../merge-queue.js';
+import { formatMergeQueueConsole, formatMergeQueueMarkdown } from '../formatters/merge-queue.js';
+import { checkAgainstMergeQueue, type MergeQueueCheckReport } from '../merge-queue.js';
 import { runTriage } from '../triage.js';
 import type { TriageReport } from '../types.js';
 

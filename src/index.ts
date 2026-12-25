@@ -12,3 +12,4 @@ export * from './github/index.js';
 export * from './ai/index.js';
 export * from './triage.js';
 export * from './merge-queue.js';
+export * from './formatters/merge-queue.js';

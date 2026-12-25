@@ -1,8 +1,10 @@
 import * as crypto from 'node:crypto';
 import { MergeEvaluation, MergeTrainCandidate, PairRecord } from '../types.js';
 import { BatchMergeCoordinator } from './batch-merge.js';
+import { Budget } from './budget.js';
 import { GitExecutionMode, GitRunner } from './git-runner.js';
 import { GitSandbox } from './git-sandbox.js';
+import { MergeRefs } from './merge-refs.js';
 
 export interface TrainGrouperOptions {
   /** When true (and prHeadShas are supplied), verifies final trains via real sequential commits. */
@@ -22,42 +24,15 @@ export interface RealCommitChainVerificationResult {
   evaluation?: MergeEvaluation;
 }
 
-function isTimeoutError(err: unknown): boolean {
-  return err instanceof Error && /timed out/i.test(err.message);
-}
+const trainId = (prs: number[]): string =>
+  'train-' + crypto.createHash('sha256').update(prs.join(',')).digest('hex').slice(0, 8);
 
 export class MergeTrainGrouper {
-  private readonly runner: GitRunner;
-  private readonly sandbox: GitSandbox;
-  private readonly options: TrainGrouperOptions;
-  private readonly now: () => number;
-
-  constructor(runner: GitRunner, sandbox: GitSandbox, options?: TrainGrouperOptions) {
-    this.runner = runner;
-    this.sandbox = sandbox;
-    this.options = options ?? {};
-    this.now = options?.now ?? Date.now;
-  }
-
-  private isBudgetExceeded(deadlineMs?: number): boolean {
-    const effectiveDeadline = deadlineMs ?? this.options.deadlineMs;
-    return effectiveDeadline !== undefined && this.now() >= effectiveDeadline;
-  }
-
-  private remainingTimeoutMs(
-    overrideTimeoutMs?: number,
-    overrideDeadlineMs?: number
-  ): number | undefined {
-    const deadline = overrideDeadlineMs ?? this.options.deadlineMs;
-    const baseTimeout = overrideTimeoutMs ?? this.options.timeoutMs;
-    if (deadline !== undefined) {
-      const remaining = Math.max(0, deadline - this.now());
-      return baseTimeout !== undefined && baseTimeout > 0
-        ? Math.min(baseTimeout, remaining)
-        : remaining;
-    }
-    return baseTimeout;
-  }
+  constructor(
+    private readonly runner: GitRunner,
+    private readonly sandbox: GitSandbox,
+    private readonly options: TrainGrouperOptions = {}
+  ) {}
 
   /**
    * Partitions compatible PRs into candidate merge trains and validates each train
@@ -85,7 +60,6 @@ export class MergeTrainGrouper {
 
     const executionMode: GitExecutionMode =
       this.options.executionMode ?? (await this.runner.getVersion()).mode;
-    const useFallback = executionMode === 'commit-tree-fallback-2.40+';
 
     // 1. Build Conflict Graph: treat non-clean evaluations (conflict/error/timeout)
     //    and skipped pairs (mega_pr/time_budget_exceeded) as incompatible
@@ -124,205 +98,65 @@ export class MergeTrainGrouper {
     // T^(1) = T_1
     // T^(j) = merge(baseTree, T^(j-1), T_j)
     // If conflict detected, expel pr_j from train to handle non-transitivity
+    const { timeoutMs, deadlineMs, now, concurrency, onBudgetExceeded } = this.options;
+    const budget = new Budget({ deadlineMs, timeoutMs, now, onExceeded: onBudgetExceeded });
+    const refs = new MergeRefs(this.runner, budget, { mode: executionMode, baseSha, baseTreeOid });
     const coordinator = new BatchMergeCoordinator({
       cwd: this.sandbox.repoDir,
       sandbox: this.sandbox,
-      timeoutMs: this.options.timeoutMs,
-      concurrency: this.options.concurrency,
-      deadlineMs: this.options.deadlineMs,
-      now: this.options.now,
+      timeoutMs,
+      concurrency,
+      deadlineMs,
+      now,
     });
 
-    const finalCandidates: MergeTrainCandidate[] = [];
+    const verifiedTrains: Array<{ prs: number[]; treeOid: string }> = [];
     const expelledPrs: number[] = [];
-    const syntheticCommitByTree = new Map<string, string>();
-    const getOrCreateSyntheticCommit = async (treeOid: string): Promise<string> => {
-      const existing = syntheticCommitByTree.get(treeOid);
-      if (existing) return existing;
-      const timeout = this.remainingTimeoutMs();
-      if (this.options.deadlineMs !== undefined && (timeout ?? 0) <= 0) {
-        throw new Error('Git command timed out after 0ms: time budget exceeded');
-      }
-      const commitSha = await this.runner.commitTree(treeOid, [baseSha], 'triage-proj', timeout);
-      syntheticCommitByTree.set(treeOid, commitSha);
-      return commitSha;
-    };
-
     for (const train of tentativeTrains) {
-      if (train.length === 0) continue;
-
-      const verifiedTrainPrs: number[] = [train[0]];
-      let currentTree = prTrees.get(train[0])!;
-      let currentBranch = currentTree;
-      let startIndex = 1;
-
-      if (useFallback && train.length > 1) {
-        if (this.isBudgetExceeded()) {
-          this.options.onBudgetExceeded?.();
-          expelledPrs.push(...train.slice(1));
-          startIndex = train.length;
-        } else {
-          try {
-            currentBranch = await getOrCreateSyntheticCommit(currentTree);
-          } catch (err) {
-            if (isTimeoutError(err)) {
-              this.options.onBudgetExceeded?.();
-              expelledPrs.push(...train.slice(1));
-              startIndex = train.length;
-            } else {
-              throw err;
-            }
-          }
-        }
-      }
-
-      for (let i = startIndex; i < train.length; i++) {
-        if (this.isBudgetExceeded()) {
-          this.options.onBudgetExceeded?.();
+      const verified = { prs: [train[0]], treeOid: prTrees.get(train[0])! };
+      verifiedTrains.push(verified);
+      for (let i = 1; i < train.length; i++) {
+        const step = await budget.run(async () => {
+          const id = `cum-${train[i]}`;
+          const task = {
+            id,
+            base: refs.base,
+            branchA: await refs.for(verified.treeOid),
+            branchB: await refs.for(prTrees.get(train[i])!),
+          };
+          return (await coordinator.evaluateBatch([task], deadlineMs)).get(id);
+        });
+        if (!step || step.status === 'timeout') {
+          budget.markExceeded();
           expelledPrs.push(...train.slice(i));
           break;
         }
-
-        const nextPr = train[i];
-        const nextTree = prTrees.get(nextPr)!;
-        let nextBranch = nextTree;
-        if (useFallback) {
-          try {
-            nextBranch = await getOrCreateSyntheticCommit(nextTree);
-          } catch (err) {
-            if (isTimeoutError(err)) {
-              this.options.onBudgetExceeded?.();
-              expelledPrs.push(...train.slice(i));
-              break;
-            }
-            throw err;
-          }
-        }
-
-        // Perform cumulative 3-way merge between current accumulated state and next PR
-        const evalMap = await coordinator.evaluateBatch(
-          [
-            {
-              id: `cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`,
-              base: useFallback ? baseSha : baseTreeOid,
-              branchA: currentBranch,
-              branchB: nextBranch,
-            },
-          ],
-          this.options.deadlineMs
-        );
-
-        const result = evalMap.get(`cum-${verifiedTrainPrs.join('+')}-with-${nextPr}`);
-        if (result && result.status === 'clean') {
-          // Success: next PR merges cleanly into the accumulated tree
-          currentTree = result.treeOid;
-          verifiedTrainPrs.push(nextPr);
-          if (i + 1 < train.length) {
-            if (useFallback) {
-              if (this.isBudgetExceeded()) {
-                this.options.onBudgetExceeded?.();
-                expelledPrs.push(...train.slice(i + 1));
-                break;
-              }
-              try {
-                currentBranch = await getOrCreateSyntheticCommit(currentTree);
-              } catch (err) {
-                if (isTimeoutError(err)) {
-                  this.options.onBudgetExceeded?.();
-                  expelledPrs.push(...train.slice(i + 1));
-                  break;
-                }
-                throw err;
-              }
-            } else {
-              currentBranch = currentTree;
-            }
-          }
-        } else if (result && result.status === 'timeout') {
-          this.options.onBudgetExceeded?.();
-          expelledPrs.push(...train.slice(i));
-          break;
+        if (step.status === 'clean') {
+          verified.prs.push(train[i]);
+          verified.treeOid = step.treeOid;
         } else {
-          // Cooperative conflict detected: expel nextPr from this train
-          expelledPrs.push(nextPr);
+          expelledPrs.push(train[i]); // cooperative conflict
         }
       }
+    }
+    // Every expelled PR travels alone
+    for (const pr of expelledPrs) verifiedTrains.push({ prs: [pr], treeOid: prTrees.get(pr)! });
 
-      // Compute total touched files
-      const allTouched = new Set<string>();
-      if (params.prModifiedFiles) {
-        for (const pr of verifiedTrainPrs) {
-          for (const f of params.prModifiedFiles.get(pr) ?? []) {
-            allTouched.add(f);
-          }
-        }
-      }
-
-      const groupId = 'train-' + crypto
-        .createHash('sha256')
-        .update(verifiedTrainPrs.join(','))
-        .digest('hex')
-        .slice(0, 8);
-
-      const verifiedByRealCommitChain =
-        this.options.verifyWithRealCommitChain && prHeadShas && !this.isBudgetExceeded()
-          ? (
-              await this.verifyWithRealCommitChain(
-                baseSha,
-                verifiedTrainPrs,
-                prHeadShas,
-                this.remainingTimeoutMs(),
-                this.options.deadlineMs
-              )
-            ).verified
-          : false;
-
-      finalCandidates.push({
-        groupId,
+    const candidates: MergeTrainCandidate[] = [];
+    for (const { prs, treeOid } of verifiedTrains) {
+      candidates.push({
+        groupId: trainId(prs),
         baseRefName,
-        orderedPrNumbers: verifiedTrainPrs,
-        combinedTreeOid: currentTree,
-        verifiedByRealCommitChain,
-        touchedFilesCount: allTouched.size,
+        orderedPrNumbers: prs,
+        combinedTreeOid: treeOid,
+        verifiedByRealCommitChain:
+          this.options.verifyWithRealCommitChain && prHeadShas
+            ? (await this.verifyWithRealCommitChain(baseSha, prs, prHeadShas)).verified
+            : false,
+        touchedFilesCount: new Set(prs.flatMap((pr) => params.prModifiedFiles?.get(pr) ?? [])).size,
       });
     }
-
-    // Single-PR trains for expelled PRs
-    for (const expelled of expelledPrs) {
-      const tree = prTrees.get(expelled)!;
-      const groupId = 'train-' + crypto
-        .createHash('sha256')
-        .update(String(expelled))
-        .digest('hex')
-        .slice(0, 8);
-
-      if (this.options.verifyWithRealCommitChain && prHeadShas && this.isBudgetExceeded()) {
-        this.options.onBudgetExceeded?.();
-      }
-      const verifiedByRealCommitChain =
-        this.options.verifyWithRealCommitChain && prHeadShas && !this.isBudgetExceeded()
-          ? (
-              await this.verifyWithRealCommitChain(
-                baseSha,
-                [expelled],
-                prHeadShas,
-                this.remainingTimeoutMs(),
-                this.options.deadlineMs
-              )
-            ).verified
-          : false;
-
-      finalCandidates.push({
-        groupId,
-        baseRefName,
-        orderedPrNumbers: [expelled],
-        combinedTreeOid: tree,
-        verifiedByRealCommitChain,
-        touchedFilesCount: params.prModifiedFiles?.get(expelled)?.length ?? 0,
-      });
-    }
-
-    return finalCandidates;
+    return candidates;
   }
 
   /**
@@ -334,100 +168,38 @@ export class MergeTrainGrouper {
     baseSha: string,
     orderedPrNumbers: number[],
     prHeadShas: Map<number, string>,
-    timeoutMs?: number,
-    deadlineMs?: number
+    timeoutMs = this.options.timeoutMs,
+    deadlineMs = this.options.deadlineMs
   ): Promise<RealCommitChainVerificationResult> {
-    if (orderedPrNumbers.length === 0) {
-      return { verified: false };
-    }
-
-    const effectiveTimeout = timeoutMs ?? this.options.timeoutMs;
-    const effectiveDeadline =
-      deadlineMs ??
-      this.options.deadlineMs ??
-      (timeoutMs !== undefined && timeoutMs > 0 ? this.now() + timeoutMs : undefined);
-
+    if (orderedPrNumbers.length === 0) return { verified: false };
+    const { now, concurrency, onBudgetExceeded } = this.options;
+    const budget = new Budget({ deadlineMs, timeoutMs, now, onExceeded: onBudgetExceeded });
     const coordinator = new BatchMergeCoordinator({
       cwd: this.sandbox.repoDir,
       sandbox: this.sandbox,
-      timeoutMs: effectiveTimeout,
-      concurrency: this.options.concurrency,
-      deadlineMs: effectiveDeadline,
-      now: this.options.now,
+      timeoutMs,
+      concurrency,
+      deadlineMs,
+      now,
     });
 
-    let currentCommit = baseSha;
-    let lastTreeOid: string | undefined;
-
-    for (let i = 0; i < orderedPrNumbers.length; i++) {
-      const prNum = orderedPrNumbers[i];
-      const prHeadSha = prHeadShas.get(prNum);
-      if (!prHeadSha) {
-        return { verified: false, failedAtPr: prNum };
-      }
-
-      if (this.isBudgetExceeded(effectiveDeadline)) {
-        this.options.onBudgetExceeded?.();
-        return {
-          verified: false,
-          failedAtPr: prNum,
-          evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
-        };
-      }
-
-      const taskId = `real-chain-${i}-${prNum}`;
-      const evalMap = await coordinator.evaluateBatch(
-        [
-          {
-            id: taskId,
-            branchA: currentCommit,
-            branchB: prHeadSha,
-          },
-        ],
-        effectiveDeadline
-      );
-
-      const evaluation = evalMap.get(taskId);
-      if (!evaluation || evaluation.status !== 'clean') {
-        if (evaluation?.status === 'timeout') {
-          this.options.onBudgetExceeded?.();
+    let tip = baseSha;
+    let treeOid: string | undefined;
+    for (const prNum of orderedPrNumbers) {
+      const head = prHeadShas.get(prNum);
+      if (!head) return { verified: false, failedAtPr: prNum };
+      const evaluation: MergeEvaluation = (await budget.run(async (timeout) => {
+        const step = (await coordinator.evaluateBatch([{ id: 'step', branchA: tip, branchB: head }], deadlineMs)).get('step')!;
+        if (step.status === 'clean' && prNum !== orderedPrNumbers.at(-1)) {
+          tip = await this.runner.commitTree(step.treeOid, [tip, head], `triage-train-merge #${prNum}`, timeout);
         }
-        return { verified: false, failedAtPr: prNum, evaluation };
-      }
-
-      lastTreeOid = evaluation.treeOid;
-      if (i + 1 < orderedPrNumbers.length) {
-        const remaining = this.remainingTimeoutMs(effectiveTimeout, effectiveDeadline);
-        if (effectiveDeadline !== undefined && (remaining ?? 0) <= 0) {
-          this.options.onBudgetExceeded?.();
-          return {
-            verified: false,
-            failedAtPr: prNum,
-            evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
-          };
-        }
-        try {
-          currentCommit = await this.runner.commitTree(
-            evaluation.treeOid,
-            [currentCommit, prHeadSha],
-            `triage-train-merge #${prNum}`,
-            remaining
-          );
-        } catch (err) {
-          if (isTimeoutError(err)) {
-            this.options.onBudgetExceeded?.();
-            return {
-              verified: false,
-              failedAtPr: prNum,
-              evaluation: { status: 'timeout', timeoutMs: effectiveTimeout ?? 0 },
-            };
-          }
-          throw err;
-        }
-      }
+        return step;
+      })) ?? { status: 'timeout', timeoutMs: timeoutMs ?? 0 };
+      if (evaluation.status === 'timeout') budget.markExceeded();
+      if (evaluation.status !== 'clean') return { verified: false, failedAtPr: prNum, evaluation };
+      treeOid = evaluation.treeOid;
     }
-
-    return { verified: true, treeOid: lastTreeOid };
+    return { verified: true, treeOid };
   }
 
   private pairKey(prA: number, prB: number): string {

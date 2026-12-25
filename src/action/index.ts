@@ -8,9 +8,9 @@ import {
   GITHUB_STEP_SUMMARY_MAX_BYTES,
   MarkdownFormatter,
 } from '../formatters/markdown.js';
+import { formatMergeQueueMarkdown } from '../formatters/merge-queue.js';
 import {
   checkAgainstMergeQueue,
-  formatMergeQueueMarkdown,
   type CheckMergeQueueOptions,
   type MergeQueueCheckReport,
 } from '../merge-queue.js';

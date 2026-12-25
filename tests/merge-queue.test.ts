@@ -7,9 +7,8 @@ import { GitFixture } from './helpers/git-fixture.js';
 import { GitRunner, type GitExecutionMode } from '../src/core/git-runner.js';
 import {
   checkAgainstMergeQueue,
-  formatMergeQueueConsole,
-  formatMergeQueueMarkdown,
 } from '../src/merge-queue.js';
+import { formatMergeQueueConsole, formatMergeQueueMarkdown } from '../src/formatters/merge-queue.js';
 import { parseCliArgs } from '../src/cli/index.js';
 
 interface MockPrSpec {
