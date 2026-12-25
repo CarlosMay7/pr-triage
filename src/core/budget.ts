@@ -1,56 +1,55 @@
+/** Longest delay Node timers support; larger values would fire immediately. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+export const clampTimer = (ms: number): number => Math.min(Math.max(0, ms), MAX_TIMER_MS);
+
 export class GitTimeoutError extends Error {}
 
-export function isTimeoutError(err: unknown): boolean {
-  return err instanceof GitTimeoutError || (err instanceof Error && /timed out/i.test(err.message));
-}
-
-/** Wall-clock budget shared by every phase of a run. */
+/** Wall-clock budget shared by every phase of an analysis. */
 export class Budget {
   private hit = false;
+  private readonly deadlineMs: number;
 
   constructor(
-    private readonly opts: {
-      deadlineMs?: number;
-      timeoutMs?: number;
-      now?: () => number;
-      onExceeded?: () => void;
-    }
-  ) {}
+    totalMs: number,
+    public readonly now: () => number = Date.now
+  ) {
+    this.deadlineMs = now() + totalMs;
+  }
 
+  /** True once something had to be left out for lack of time. */
   public get partial(): boolean {
     return this.hit;
   }
 
   public markExceeded(): void {
     this.hit = true;
-    this.opts.onExceeded?.();
+  }
+
+  public remaining(): number {
+    return Math.max(0, this.deadlineMs - this.now());
   }
 
   public exceeded(): boolean {
-    return this.opts.deadlineMs !== undefined && this.now() >= this.opts.deadlineMs;
+    return this.remaining() === 0;
   }
 
-  public remaining(): number | undefined {
-    const { deadlineMs, timeoutMs } = this.opts;
-    if (deadlineMs === undefined) return timeoutMs;
-    const left = Math.max(0, deadlineMs - this.now());
-    return timeoutMs ? Math.min(timeoutMs, left) : left;
+  /** Deadline that leaves part of the time for later phases, so that one slow PR cannot use it all. */
+  public phaseDeadline(share: number): number {
+    return this.now() + this.remaining() * share;
   }
 
-  /** Runs `fn` with the time that is left; returns undefined and marks the run partial if there is none or git times out. */
-  public async run<T>(fn: (timeoutMs?: number) => Promise<T>): Promise<T | undefined> {
-    if (!this.exceeded()) {
+  /** Runs `fn` with the time that is left. Returns undefined, and marks the run partial, if it does not fit. */
+  public async run<T>(fn: (timeoutMs: number) => Promise<T>): Promise<T | undefined> {
+    const timeoutMs = this.remaining();
+    if (timeoutMs > 0) {
       try {
-        return await fn(this.remaining());
+        return await fn(timeoutMs);
       } catch (err) {
-        if (!isTimeoutError(err)) throw err;
+        if (!(err instanceof GitTimeoutError)) throw err;
       }
     }
     this.markExceeded();
     return undefined;
-  }
-
-  private now(): number {
-    return (this.opts.now ?? Date.now)();
   }
 }

@@ -1,207 +1,78 @@
-import * as fs from 'node:fs';
-import { TriageAnalyzer } from './core/analyzer.js';
-import type { GitRunner } from './core/git-runner.js';
-import { PathPruner } from './core/pruner.js';
-import { fetchOpenPullRequests } from './github/index.js';
+import { TriageAnalyzer, type AnalyzerOptions } from './core/analyzer.js';
+import { Budget } from './core/budget.js';
+import { REBASE_WARNING } from './core/landing.js';
+import type { GitHubClient } from './github/api.js';
+import { fetchOpenPullRequests } from './github/pull-requests.js';
 import { withTriageSession, type SessionOptions } from './session.js';
-import type { BaseBranchReport, PullRequestRef, TriageReport } from './types.js';
+import type { BaseBranchReport, PullRequestRef, SkippedPr, TriageReport } from './types.js';
+import { readToolVersion } from './version.js';
 
-export interface RunTriageOptions extends SessionOptions {
-  owner: string;
-  repo: string;
-  token: string;
-  /** Optional list of base branch names to analyze. */
+export const DEFAULT_TIME_BUDGET_MS = 60_000;
+
+export interface RunTriageOptions
+  extends SessionOptions,
+    GitHubClient,
+    Pick<AnalyzerOptions, 'mergeMethod' | 'staleThreshold' | 'maxFilesPerPR' | 'ignoreHotFiles'> {
+  /** Base branches to analyse (defaults to every branch with open PRs). */
   baseRefs?: string[];
-  /** Number of commits behind base/CI base before a PR is marked stale. */
-  staleThreshold?: number;
-  /** Maximum changed files per PR before skipping pairwise evaluation. */
-  maxFilesPerPR?: number;
-  /** Glob patterns for hot files to ignore during pruning. */
-  ignoreHotFiles?: string[];
-  /** Overall time budget in milliseconds across analysis. */
+  /** Time for the analysis, in milliseconds. Downloads are not included. */
   timeBudgetMs?: number;
-  /** Assumed merge strategy metadata included in the report. */
-  assumedMergeMethod?: 'merge' | 'squash' | 'rebase';
-  /** Verify candidate merge trains using real sequential commit chains. */
-  verifyWithRealCommitChain?: boolean;
-  /** Injectable fetch implementation for testing without network access. */
-  fetch?: typeof globalThis.fetch;
-  /** Optional GraphQL endpoint override. */
-  graphqlEndpoint?: string;
 }
 
-function readToolVersion(): string {
-  try {
-    const pkgUrl = new URL('../package.json', import.meta.url);
-    const pkg = JSON.parse(fs.readFileSync(pkgUrl, 'utf8')) as { version?: unknown };
-    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
-  } catch {
-    return '0.0.0';
-  }
-}
-
-function parseEffectiveGitConfig(defaultArgs: string[]): Record<string, string> {
-  const config: Record<string, string> = {};
-  for (let i = 0; i < defaultArgs.length - 1; i++) {
-    if (defaultArgs[i] === '-c') {
-      const entry = defaultArgs[i + 1];
-      const eqIdx = entry.indexOf('=');
-      if (eqIdx > 0) {
-        config[entry.slice(0, eqIdx)] = entry.slice(eqIdx + 1);
-      }
-      i++;
-    }
-  }
-  return config;
-}
-
-function groupByBaseRef(prs: ReadonlyArray<PullRequestRef>): Map<string, PullRequestRef[]> {
-  const grouped = new Map<string, PullRequestRef[]>();
-  for (const pr of prs) {
-    const existing = grouped.get(pr.baseRefName);
-    if (existing) {
-      existing.push(pr);
-    } else {
-      grouped.set(pr.baseRefName, [pr]);
-    }
-  }
-  return grouped;
-}
-
-async function collectPartialAndSkipped(
-  reportsByBase: Record<string, BaseBranchReport>,
-  exceededBudget: boolean,
-  runner: GitRunner,
-  maxFilesPerPR: number,
-  ignoreHotFiles?: string[]
-): Promise<{ partial: boolean; skippedPRs: Array<{ prNumber: number; reason: string }> }> {
-  let partial = exceededBudget;
-  const skippedPRs: Array<{ prNumber: number; reason: string }> = [];
-  const seen = new Set<string>();
-
-  const addSkipped = (prNumber: number, reason: string): void => {
-    const key = `${prNumber}:${reason}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    skippedPRs.push({ prNumber, reason });
-  };
-
-  let pruner: PathPruner | undefined;
-
-  for (const baseReport of Object.values(reportsByBase)) {
-    const diagByPr = new Map(baseReport.diagnostics.map((d) => [d.prNumber, d]));
-    const megaCandidates = new Set<number>();
-
-    for (const diag of baseReport.diagnostics) {
-      if (diag.baseEvaluation.status === 'timeout') {
-        partial = true;
-        addSkipped(diag.prNumber, 'timeout');
-      }
-    }
-
-    for (const pair of baseReport.pairMatrix) {
-      if (pair.status.state !== 'skipped') continue;
-      if (pair.status.reason === 'time_budget_exceeded') {
-        partial = true;
-        addSkipped(pair.prA, 'time_budget_exceeded');
-        addSkipped(pair.prB, 'time_budget_exceeded');
-      } else if (pair.status.reason === 'mega_pr') {
-        megaCandidates.add(pair.prA);
-        megaCandidates.add(pair.prB);
-      } else if (pair.status.reason === 'base_conflict') {
-        if (diagByPr.get(pair.prA)?.baseEvaluation.status === 'conflict') {
-          addSkipped(pair.prA, 'base_conflict');
-        }
-        if (diagByPr.get(pair.prB)?.baseEvaluation.status === 'conflict') {
-          addSkipped(pair.prB, 'base_conflict');
-        }
-      }
-    }
-
-    // Attribute mega_pr strictly to PRs whose filtered modified file count exceeds maxFilesPerPR.
-    if (megaCandidates.size > 0) {
-      pruner ??= new PathPruner(runner, { maxFilesPerPR, ignoreHotFiles });
-      for (const prNumber of Array.from(megaCandidates).sort((a, b) => a - b)) {
-        const diag = diagByPr.get(prNumber);
-        if (!diag || diag.baseEvaluation.status !== 'clean') continue;
-        const profile = await pruner.buildProfile(
-          prNumber,
-          baseReport.baseTreeOid,
-          diag.baseEvaluation.treeOid
-        );
-        if (profile.modifiedFiles.length > maxFilesPerPR) {
-          addSkipped(prNumber, 'mega_pr');
-        }
-      }
-    }
-  }
-
-  return { partial, skippedPRs };
-}
-
-/**
- * Orchestrates a complete end-to-end PR triage run: fetches open PRs, then runs Phase 1/2/3 per base branch.
- */
+/** Analyses every open PR against its base branch and against the other PRs. */
 export async function runTriage(options: RunTriageOptions): Promise<TriageReport> {
   const startTime = Date.now();
-  const timeBudgetMs = options.timeBudgetMs ?? 60_000;
-  const maxFilesPerPR = options.maxFilesPerPR ?? 500;
-  const upstreamRepo = `${options.owner}/${options.repo}`;
+  const { mergeMethod = 'merge' } = options;
 
-  return withTriageSession(options, async (session) => {
-    const { runner, sandbox, git } = session;
-    const prs = await session.ingest(
-      await fetchOpenPullRequests({
-        owner: options.owner,
-        repo: options.repo,
-        token: options.token,
-        baseRefs: options.baseRefs,
-        fetch: options.fetch,
-        endpoint: options.graphqlEndpoint,
-      })
-    );
-
-    const grouped = groupByBaseRef(prs);
-    const reportsByBase: Record<string, BaseBranchReport> = {};
-    for (const baseRef of Array.from(grouped.keys()).sort()) {
-      const analyzer = new TriageAnalyzer(runner, sandbox, {
-        upstreamRepo,
-        staleThreshold: options.staleThreshold,
-        maxFilesPerPR,
-        ignoreHotFiles: options.ignoreHotFiles,
-        timeBudgetMs: Math.max(1, timeBudgetMs - (Date.now() - startTime)),
-        executionMode: git.mode,
-        verifyWithRealCommitChain: options.verifyWithRealCommitChain,
-      });
-      const report = await analyzer.analyzeBase(await session.resolveBaseRef(baseRef), grouped.get(baseRef)!);
-      reportsByBase[baseRef] = {
-        ...report,
-        baseRefName: baseRef,
-        mergeTrains: report.mergeTrains.map((t) => ({ ...t, baseRefName: baseRef })),
-      };
+  return withTriageSession(options, async ({ runner, sandbox, gitVersion, load }) => {
+    const warnings = mergeMethod === 'rebase' ? [REBASE_WARNING] : [];
+    const found = await fetchOpenPullRequests(options, options.baseRefs);
+    for (const branch of options.baseRefs ?? []) {
+      if (!found.some((pr) => pr.baseRefName === branch)) warnings.push(`No open pull requests target "${branch}".`);
     }
 
-    const executionTimeMs = Date.now() - startTime;
-    const { partial, skippedPRs } = await collectPartialAndSkipped(
-      reportsByBase,
-      executionTimeMs > timeBudgetMs,
-      runner,
-      maxFilesPerPR,
-      options.ignoreHotFiles
-    );
+    const { prs, bases } = await load(found, [...new Set(found.map((pr) => pr.baseRefName))]);
+    const budget = new Budget(options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
+    const analyzer = new TriageAnalyzer(runner, sandbox, {
+      ...options,
+      mergeMethod,
+      upstreamRepo: `${options.owner}/${options.repo}`,
+    });
+
+    // The branch with most PRs first, so that a side branch cannot use up its time
+    const reportsByBase: Record<string, BaseBranchReport> = {};
+    const skippedPRs: SkippedPr[] = [];
+    for (const [refName, basePrs] of groupByBase(prs)) {
+      const base = bases.get(refName);
+      if (!base) {
+        warnings.push(`Branch "${refName}" does not exist on the remote: its pull requests were not analysed.`);
+        skippedPRs.push(...basePrs.map((pr) => ({ prNumber: pr.number, reason: 'base_not_found' as const })));
+        continue;
+      }
+      reportsByBase[refName] = await analyzer.analyzeBase(base, basePrs, prs, budget);
+      skippedPRs.push(...reportsByBase[refName].skippedPRs);
+    }
 
     return {
-      repo: upstreamRepo,
+      repo: `${options.owner}/${options.repo}`,
       toolVersion: readToolVersion(),
       timestamp: new Date().toISOString(),
-      gitVersion: git.raw,
-      gitExecutionMode: git.mode,
-      effectiveGitConfig: parseEffectiveGitConfig(sandbox.getDefaultArgs()),
-      assumedMergeMethod: options.assumedMergeMethod ?? 'merge',
-      executionTimeMs,
-      partial,
+      gitVersion,
+      effectiveGitConfig: { ...sandbox.config },
+      mergeMethod,
+      executionTimeMs: Date.now() - startTime,
+      partial:
+        Object.values(reportsByBase).some((report) => report.partial) ||
+        skippedPRs.some((skipped) => skipped.reason === 'base_not_found'),
       skippedPRs,
+      warnings,
       reportsByBase,
     };
   });
+}
+
+function groupByBase(prs: PullRequestRef[]): Array<[string, PullRequestRef[]]> {
+  const groups = new Map<string, PullRequestRef[]>();
+  for (const pr of prs) groups.set(pr.baseRefName, [...(groups.get(pr.baseRefName) ?? []), pr]);
+  return [...groups].sort(([nameA, a], [nameB, b]) => b.length - a.length || nameA.localeCompare(nameB));
 }

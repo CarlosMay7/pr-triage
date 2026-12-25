@@ -1,318 +1,151 @@
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { GitFixture } from './helpers/git-fixture.js';
-import { GitRunner, type GitExecutionMode } from '../src/core/git-runner.js';
-import {
-  checkAgainstMergeQueue,
-} from '../src/merge-queue.js';
-import { formatMergeQueueConsole, formatMergeQueueMarkdown } from '../src/formatters/merge-queue.js';
-import { parseCliArgs } from '../src/cli/index.js';
+import { describe, expect, it } from 'vitest';
+import { Project } from './helpers/project.js';
+import { text } from './helpers/text.js';
 
-interface MockPrSpec {
-  number: number;
-  title: string;
-  headRefName: string;
-  headSha: string;
-  baseRefName?: string;
-  baseSha: string;
-}
+describe('check-queue', () => {
+  it('is ready when the PR merges after all the queue', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 1: 'one' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }) } });
+    project.openPr(3, { files: { 'app.ts': text({ 9: 'three' }) } });
+    project.queues.main = { prs: [2, 1] };
 
-function createMockGraphQLFetch(params: {
-  candidate: MockPrSpec;
-  mergeQueueEnabled: boolean;
-  queueEntries: Array<{ position: number; state: string; pr: MockPrSpec }>;
-}): typeof globalThis.fetch {
-  return (async (_input: string | URL | Request, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? '{}')) as {
-      query?: string;
-      variables?: Record<string, unknown>;
-    };
+    const report = await project.checkQueue(3);
 
-    const toPrNode = (pr: MockPrSpec) => ({
-      number: pr.number,
-      title: pr.title,
-      author: { login: 'octocat' },
-      headRepository: { nameWithOwner: 'owner/repo' },
-      headRepositoryOwner: { login: 'owner' },
-      headRefName: pr.headRefName,
-      headRefOid: pr.headSha,
-      baseRefName: pr.baseRefName ?? 'main',
-      baseRefOid: pr.baseSha,
-      isDraft: false,
-      updatedAt: '2026-12-21T00:00:00Z',
+    expect(report).toMatchObject({
+      branch: 'main',
+      baseSha: project.sha('main'),
+      verdict: 'ready',
+      reasons: [],
+      warnings: [],
+      partial: false,
+      queueEnabled: true,
+      alreadyInQueue: false,
+      candidateIsNoOp: false,
+      queueEvaluation: { status: 'clean' },
     });
+    expect(report.queueEntries.map((e) => [e.position, e.prNumber, e.evaluation.status])).toEqual([[1, 2, 'clean'], [2, 1, 'clean']]);
+  });
 
-    if (body.query?.includes('FetchPullRequestByNumber')) {
-      return new Response(
-        JSON.stringify({
-          data: {
-            repository: {
-              pullRequest: toPrNode(params.candidate),
-            },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
+  it('is blocked by a queued PR, and says which one and where', async () => {
+    using project = new Project({ 'app.ts': text(), 'docs.md': text() });
+    project.openPr(1, { files: { 'docs.md': text({ 1: 'one' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }) } });
+    project.openPr(3, { files: { 'app.ts': text({ 9: 'three' }) } });
+    project.openPr(4, { files: { 'app.ts': text({ 5: 'four' }), 'docs.md': text({ 1: 'four' }) } });
+    project.queues.main = { prs: [1, 2, 3] };
 
-    if (body.query?.includes('FetchMergeQueueEntries')) {
-      return new Response(
-        JSON.stringify({
-          data: {
-            repository: {
-              mergeQueue: params.mergeQueueEnabled
-                ? {
-                    entries: {
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                      nodes: params.queueEntries.map((entry) => ({
-                        position: entry.position,
-                        state: entry.state,
-                        pullRequest: toPrNode(entry.pr),
-                      })),
-                    },
-                  }
-                : null,
-            },
-          },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
+    const report = await project.checkQueue(4);
 
-    return new Response(JSON.stringify({ errors: [{ message: 'Unexpected query' }] }), {
-      status: 400,
+    expect(report.verdict).toBe('blocked');
+    expect(report.reasons).toEqual([
+      'Conflicts with queued PR #1 (position 1) in docs.md',
+      'Conflicts with queued PR #2 (position 2) in app.ts',
+    ]);
+    expect(report.queueEntries.map((e) => e.conflictsWithCandidate)).toEqual([['docs.md'], ['app.ts'], []]);
+  });
+
+  it('is blocked when it only conflicts with several queued PRs together', async () => {
+    using project = new Project({ 'old/a.ts': text(), 'old/b.ts': text({ 1: 'b' }) });
+    project.openPr(1, { rename: { 'old/a.ts': 'new/a.ts' } });
+    project.openPr(2, { rename: { 'old/b.ts': 'new/b.ts' } });
+    project.openPr(3, { files: { 'old/c.ts': 'c\n' } });
+
+    project.queues.main = { prs: [1] };
+    expect((await project.checkQueue(3)).verdict).toBe('ready');
+    project.queues.main = { prs: [1, 2] };
+    expect((await project.checkQueue(3)).verdict).toBe('blocked');
+  });
+
+  it('is blocked when it conflicts with the branch, as it is on GitHub', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
+    project.commit('main', { files: { 'app.ts': text({ 5: 'main' }) } });
+
+    const report = await project.checkQueue(1);
+
+    expect(report).toMatchObject({ verdict: 'blocked', reasons: ['Conflicts with "main" in app.ts'], queueEvaluation: null });
+  });
+
+  it('works without a queue, and says so', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
+
+    const report = await project.checkQueue(1);
+
+    expect(report).toMatchObject({ verdict: 'ready', queueEnabled: false, queueEntries: [], queueEvaluation: null });
+  });
+
+  it.each([
+    ['MERGE', 'ready'],
+    ['SQUASH', 'blocked'],
+  ] as const)('uses the merge method of the queue: a PR stacked on a queued one, %s', async (mergeMethod, verdict) => {
+    using project = new Project({ 'app.ts': text() });
+    const parent = project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
+    project.openPr(2, { parents: [parent], files: { 'app.ts': text({ 5: 'one and two' }) } });
+    project.queues.main = { prs: [1], mergeMethod };
+
+    const report = await project.checkQueue(2);
+    expect(report).toMatchObject({ verdict, mergeMethod: mergeMethod.toLowerCase() });
+
+    const forced = await project.checkQueue(2, { mergeMethod: 'squash' });
+    expect(forced).toMatchObject({ verdict: 'blocked', mergeMethod: 'squash' });
+  });
+
+  it('ignores what is behind it when it is already in the queue', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 1: 'one' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }) } });
+    project.openPr(3, { files: { 'app.ts': text({ 5: 'three' }) } });
+    project.queues.main = { prs: [1, 2, 3] };
+
+    const report = await project.checkQueue(2);
+
+    expect(report).toMatchObject({ verdict: 'ready', alreadyInQueue: true });
+    expect(report.queueEntries.map((e) => e.prNumber)).toEqual([1]);
+  });
+
+  it('leaves out a queued PR that GitHub will take out for its conflicts', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
+    project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }), 'new.ts': 'two\n' } });
+    project.openPr(3, { files: { 'new.ts': 'three\n' } });
+    project.queues.main = { prs: [1, 2] };
+
+    const report = await project.checkQueue(3);
+
+    expect(report.verdict).toBe('ready');
+    expect(report.queueEntries[1].evaluation.status).toBe('conflict');
+    expect(report.warnings).toEqual([expect.stringContaining('Queued PR #2 (position 2) conflicts with what is ahead of it')]);
+  });
+
+  it('never gives a green light when something could not be evaluated', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { parents: [], files: { 'orphan.ts': 'orphan\n' } });
+    project.openPr(2, { files: { 'app.ts': text({ 5: 'two' }) } });
+    project.queues.main = { prs: [1] };
+
+    const incomplete = await project.checkQueue(2);
+    expect(incomplete).toMatchObject({ verdict: 'unknown', partial: true });
+    expect(incomplete.reasons).toEqual([expect.stringContaining('Queued PR #1 (position 1) was not taken into account')]);
+
+    const outOfTime = await project.checkQueue(2, { timeBudgetMs: 0 });
+    expect(outOfTime).toMatchObject({ verdict: 'unknown', partial: true, baseEvaluation: { status: 'timeout' } });
+  });
+
+  it('does not accept a PR that is not open, and warns about drafts and other branches', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.commit('next', { parents: [project.sha('main')], files: { 'next.ts': 'next\n' } });
+    project.openPr(1, { state: 'MERGED', files: { 'one.ts': 'one\n' } });
+    project.openPr(2, { isDraft: true, files: { 'two.ts': 'two\n' } });
+
+    expect(await project.checkQueue(1)).toMatchObject({ verdict: 'blocked', reasons: ['PR #1 is merged'] });
+    expect(await project.checkQueue(2, { baseRef: 'next' })).toMatchObject({
+      verdict: 'ready',
+      branch: 'next',
+      warnings: [expect.stringContaining('#2 is a draft'), expect.stringContaining('targets "main", but it was checked against "next"')],
     });
-  }) as typeof globalThis.fetch;
-}
-
-describe('GitHub Merge Queue Pre-Check (checkAgainstMergeQueue)', () => {
-  let fixture: GitFixture;
-  let bareOriginDir: string;
-
-  beforeEach(() => {
-    fixture = new GitFixture();
-    bareOriginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-triage-mq-origin-'));
-    execFileSync('git', ['init', '--bare', bareOriginDir], { stdio: 'ignore' });
-    fixture.git(['remote', 'add', 'origin', bareOriginDir]);
-  });
-
-  afterEach(() => {
-    fixture.dispose();
-    fs.rmSync(bareOriginDir, { recursive: true, force: true });
-  });
-
-  function pushPrRef(branchName: string, prNumber: number): string {
-    const sha = fixture.getRevParse(branchName);
-    fixture.git(['push', 'origin', `${branchName}:refs/pull/${prNumber}/head`]);
-    return sha;
-  }
-
-  it('handles disabled merge queue gracefully and checks candidate against base', async () => {
-    const baseSha = fixture.commitFile('README.md', 'hello\n', 'init');
-    fixture.git(['push', 'origin', 'main']);
-
-    fixture.createBranch('feat-clean', 'main');
-    fixture.checkout('feat-clean');
-    const candSha = fixture.commitFile('feature.ts', 'export const ok = true;\n', 'add feature');
-    pushPrRef('feat-clean', 42);
-    fixture.checkout('main');
-
-    const report = await checkAgainstMergeQueue({
-      owner: 'owner',
-      repo: 'repo',
-      token: 'ghp_test_token',
-      prNumber: 42,
-      repoDir: fixture.dir,
-      fetch: createMockGraphQLFetch({
-        candidate: { number: 42, title: 'Add feature', headRefName: 'feat-clean', headSha: candSha, baseSha },
-        mergeQueueEnabled: false,
-        queueEntries: [],
-      }),
-    });
-
-    expect(report.queueEnabled).toBe(false);
-    expect(report.canEnqueue).toBe(true);
-    expect(report.queueEntries).toEqual([]);
-    expect(report.pairwiseChecks).toEqual([]);
-    expect(report.cumulativeQueueEvaluation).toBeNull();
-    expect(report.blockingReasons).toEqual([]);
-
-    const md = formatMergeQueueMarkdown(report);
-    expect(md).toContain('Ready to enqueue');
-    expect(md).toContain('Merge Queue is not enabled');
-  });
-
-  it('approves candidate when clean against base and active queue entries, keeping isolation intact', async () => {
-    const baseSha = fixture.commitFile('base.txt', 'base\n', 'init');
-    fixture.git(['push', 'origin', 'main']);
-
-    fixture.createBranch('q1', 'main');
-    fixture.checkout('q1');
-    const q1Sha = fixture.commitFile('q1.ts', 'export const q1 = 1;\n', 'q1');
-    pushPrRef('q1', 10);
-
-    fixture.createBranch('q2', 'main');
-    fixture.checkout('q2');
-    const q2Sha = fixture.commitFile('q2.ts', 'export const q2 = 2;\n', 'q2');
-    pushPrRef('q2', 11);
-
-    fixture.createBranch('cand', 'main');
-    fixture.checkout('cand');
-    const candSha = fixture.commitFile('cand.ts', 'export const c = 3;\n', 'cand');
-    pushPrRef('cand', 12);
-    fixture.checkout('main');
-
-    const configBefore = fixture.readConfigFile();
-
-    const report = await checkAgainstMergeQueue({
-      owner: 'owner',
-      repo: 'repo',
-      token: 'ghp_test_token',
-      prNumber: 12,
-      repoDir: fixture.dir,
-      fetch: createMockGraphQLFetch({
-        candidate: { number: 12, title: 'Candidate PR', headRefName: 'cand', headSha: candSha, baseSha },
-        mergeQueueEnabled: true,
-        queueEntries: [
-          { position: 1, state: 'QUEUED', pr: { number: 10, title: 'Q1', headRefName: 'q1', headSha: q1Sha, baseSha } },
-          { position: 2, state: 'QUEUED', pr: { number: 11, title: 'Q2', headRefName: 'q2', headSha: q2Sha, baseSha } },
-        ],
-      }),
-    });
-
-    expect(report.queueEnabled).toBe(true);
-    expect(report.canEnqueue).toBe(true);
-    expect(report.pairwiseChecks).toHaveLength(2);
-    expect(report.pairwiseChecks.every((c) => c.evaluation.status === 'clean')).toBe(true);
-    expect(report.cumulativeQueueEvaluation?.status).toBe('clean');
-    expect(report.blockingReasons).toEqual([]);
-
-    // Isolation check: .git/config unchanged and refs/triage/* cleaned up
-    expect(fixture.readConfigFile()).toBe(configBefore);
-    expect(fixture.git(['for-each-ref', 'refs/triage/'])).toBe('');
-
-    const consoleOut = formatMergeQueueConsole(report);
-    expect(consoleOut).toContain('READY TO ENQUEUE');
-  });
-
-  it('blocks candidate on direct pairwise conflict with a queued PR', async () => {
-    const baseSha = fixture.commitFile('src/auth.ts', 'export const mode = "cookie";\n', 'init');
-    fixture.git(['push', 'origin', 'main']);
-
-    fixture.createBranch('q1', 'main');
-    fixture.checkout('q1');
-    const q1Sha = fixture.commitFile('other.ts', 'export const x = 1;\n', 'q1');
-    pushPrRef('q1', 20);
-
-    fixture.createBranch('q2', 'main');
-    fixture.checkout('q2');
-    const q2Sha = fixture.commitFile('src/auth.ts', 'export const mode = "jwt";\n', 'q2 auth');
-    pushPrRef('q2', 21);
-
-    fixture.createBranch('cand', 'main');
-    fixture.checkout('cand');
-    const candSha = fixture.commitFile('src/auth.ts', 'export const mode = "oauth";\n', 'cand auth');
-    pushPrRef('cand', 22);
-    fixture.checkout('main');
-
-    const report = await checkAgainstMergeQueue({
-      owner: 'owner',
-      repo: 'repo',
-      token: 'ghp_test_token',
-      prNumber: 22,
-      repoDir: fixture.dir,
-      fetch: createMockGraphQLFetch({
-        candidate: { number: 22, title: 'OAuth mode', headRefName: 'cand', headSha: candSha, baseSha },
-        mergeQueueEnabled: true,
-        queueEntries: [
-          { position: 1, state: 'QUEUED', pr: { number: 20, title: 'Other', headRefName: 'q1', headSha: q1Sha, baseSha } },
-          { position: 2, state: 'QUEUED', pr: { number: 21, title: 'JWT mode', headRefName: 'q2', headSha: q2Sha, baseSha } },
-        ],
-      }),
-    });
-
-    expect(report.canEnqueue).toBe(false);
-    expect(report.pairwiseChecks[0].evaluation.status).toBe('clean');
-    expect(report.pairwiseChecks[1].evaluation.status).toBe('conflict');
-    expect(report.blockingReasons.some((r) => r.includes('#21') && r.includes('src/auth.ts'))).toBe(true);
-
-    const md = formatMergeQueueMarkdown(report);
-    expect(md).toContain('Blocked');
-    expect(md).toContain('`src/auth.ts`');
-  });
-
-  it('catches cooperative non-transitive conflict against the combined queue tail (and works in commit-tree fallback)', async () => {
-    fixture.commitFile('src/foo/x.ts', 'export const x = 1;\n', 'init x');
-    const baseSha = fixture.commitFile('src/foo/y.ts', 'export const y = 2;\n', 'init y');
-    fixture.git(['push', 'origin', 'main']);
-
-    // Q1 moves x.ts to src/bar/
-    fixture.createBranch('q1', 'main');
-    fixture.checkout('q1');
-    const q1Sha = fixture.renameFile('src/foo/x.ts', 'src/bar/x.ts', 'move x');
-    pushPrRef('q1', 30);
-
-    // Q2 moves y.ts to src/bar/ (together Q1 + Q2 empty src/foo/)
-    fixture.createBranch('q2', 'main');
-    fixture.checkout('q2');
-    const q2Sha = fixture.renameFile('src/foo/y.ts', 'src/bar/y.ts', 'move y');
-    pushPrRef('q2', 31);
-
-    // Candidate adds src/foo/new.ts
-    fixture.createBranch('cand', 'main');
-    fixture.checkout('cand');
-    const candSha = fixture.commitFile('src/foo/new.ts', 'export const z = 3;\n', 'add new in foo');
-    pushPrRef('cand', 32);
-    fixture.checkout('main');
-
-    const version = await new GitRunner(fixture.dir).getVersion();
-    const modesToTest: GitExecutionMode[] =
-      version.mode === 'native-trees-2.45+'
-        ? ['native-trees-2.45+', 'commit-tree-fallback-2.40+']
-        : ['commit-tree-fallback-2.40+'];
-
-    for (const mode of modesToTest) {
-      const report = await checkAgainstMergeQueue({
-        owner: 'owner',
-        repo: 'repo',
-        token: 'ghp_test_token',
-        prNumber: 32,
-        repoDir: fixture.dir,
-        executionMode: mode,
-        fetch: createMockGraphQLFetch({
-          candidate: { number: 32, title: 'Add new.ts', headRefName: 'cand', headSha: candSha, baseSha },
-          mergeQueueEnabled: true,
-          queueEntries: [
-            { position: 1, state: 'QUEUED', pr: { number: 30, title: 'Move x', headRefName: 'q1', headSha: q1Sha, baseSha } },
-            { position: 2, state: 'QUEUED', pr: { number: 31, title: 'Move y', headRefName: 'q2', headSha: q2Sha, baseSha } },
-          ],
-        }),
-      });
-
-      // Clean individually against base and against Q1 and Q2 pairwise
-      expect(report.candidateBaseEvaluation.status).toBe('clean');
-      expect(report.pairwiseChecks.every((c) => c.evaluation.status === 'clean')).toBe(true);
-      // Fails cumulatively at the tail of the queue!
-      expect(report.cumulativeQueueEvaluation?.status).toBe('conflict');
-      expect(report.canEnqueue).toBe(false);
-      expect(report.blockingReasons.some((r) => r.includes('Cooperative conflict'))).toBe(true);
-    }
-  });
-
-  it('parses CLI args for check-queue command', () => {
-    const parsed = parseCliArgs(['check-queue', '--pr', '42', '--base', 'main', '--format', 'json']);
-    expect(parsed.kind).toBe('check-queue');
-    if (parsed.kind === 'check-queue') {
-      expect(parsed.options.prNumber).toBe(42);
-      expect(parsed.options.baseRef).toBe('main');
-      expect(parsed.options.format).toBe('json');
-    }
-
-    expect(() => parseCliArgs(['check-queue'])).toThrow(/--pr/);
-    expect(() => parseCliArgs(['check-queue', '--pr', '0'])).toThrow(/Invalid value for --pr/);
-    expect(() => parseCliArgs(['analyze', '--pr', '42'])).toThrow(/only supported with the "check-queue"/);
+    await expect(project.checkQueue(2, { baseRef: 'gone' })).rejects.toThrow('Branch "gone" does not exist in acme/shop');
+    await expect(project.checkQueue(99)).rejects.toThrow('Pull request #99 not found');
   });
 });

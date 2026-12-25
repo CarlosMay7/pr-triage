@@ -1,221 +1,220 @@
-import { BatchMergeCoordinator, type MergeTask } from './core/batch-merge.js';
-import type { GitExecutionMode } from './core/git-runner.js';
+import { BatchMergeCoordinator } from './core/batch-merge.js';
 import { Budget } from './core/budget.js';
-import { MergeRefs } from './core/merge-refs.js';
-import { fetchMergeQueueEntries, fetchPullRequestByNumber } from './github/index.js';
+import { conflictFiles, describeFailure, isInconclusive, listFiles } from './core/evaluation.js';
+import { landPullRequest, REBASE_WARNING } from './core/landing.js';
+import type { GitHubClient } from './github/api.js';
+import { fetchMergeQueue } from './github/merge-queue.js';
+import { fetchPullRequest } from './github/pull-requests.js';
 import { withTriageSession, type SessionOptions } from './session.js';
-import type { MergeEvaluation, PullRequestRef } from './types.js';
+import { DEFAULT_TIME_BUDGET_MS } from './triage.js';
+import type { MergeEvaluation, MergeMethod, PullRequestRef } from './types.js';
+import { readToolVersion } from './version.js';
 
-export interface CheckMergeQueueOptions extends SessionOptions {
-  owner: string;
-  repo: string;
-  token: string;
-  /** Pull Request number to evaluate against the active Merge Queue. */
+export interface CheckMergeQueueOptions extends SessionOptions, GitHubClient {
+  /** PR that wants to enter the queue. */
   prNumber: number;
-  /** Override target base branch (defaults to candidate PR's baseRefName). */
+  /** Branch whose queue is checked (defaults to the PR's base). */
   baseRef?: string;
-  /** Overall time budget in milliseconds (defaults to 60000). */
+  /** Defaults to the method configured in the queue. */
+  mergeMethod?: MergeMethod;
+  /** Time for the merges, in milliseconds. Downloads are not included. */
   timeBudgetMs?: number;
-  /** Optional execution mode override (for testing commit-tree fallback on Git 2.45+). */
-  executionMode?: GitExecutionMode;
-  /** Injectable fetch implementation for testing without network access. */
-  fetch?: typeof globalThis.fetch;
-  /** Optional GraphQL endpoint override. */
-  graphqlEndpoint?: string;
 }
 
-export interface QueueEntrySummary {
+export interface QueueEntryCheck {
   position: number;
   state: string;
   prNumber: number;
   title: string;
   headSha: string;
-  baseEvaluation: MergeEvaluation;
+  /** This PR merged after everything ahead of it in the queue. */
+  evaluation: MergeEvaluation;
+  /** Files where the candidate conflicts once this PR has landed, but not before. */
+  conflictsWithCandidate: string[];
 }
 
-export interface QueuePairCheck {
-  queuePrNumber: number;
-  position: number;
-  evaluation: MergeEvaluation;
-}
+/** 'unknown' means that something could not be evaluated: it is not a green light. */
+export type QueueVerdict = 'ready' | 'blocked' | 'unknown';
 
 export interface MergeQueueCheckReport {
   repo: string;
   branch: string;
   baseSha: string;
-  baseTreeOid: string;
+  toolVersion: string;
+  timestamp: string;
   gitVersion: string;
-  gitExecutionMode: GitExecutionMode;
+  mergeMethod: MergeMethod;
   executionTimeMs: number;
-  queueEnabled: boolean;
+  verdict: QueueVerdict;
+  /** Why the verdict is not 'ready'. */
+  reasons: string[];
+  /** True when something could not be evaluated. */
+  partial: boolean;
+  /** Things to know that do not change the verdict. */
+  warnings: string[];
   candidate: PullRequestRef;
-  candidateBaseEvaluation: MergeEvaluation;
   candidateIsNoOp: boolean;
+  queueEnabled: boolean;
   alreadyInQueue: boolean;
-  queueEntries: QueueEntrySummary[];
-  pairwiseChecks: QueuePairCheck[];
-  /**
-   * Evaluation of merging the candidate PR on top of the cumulative combined state
-   * of all clean PRs currently in the merge queue (`base + Q_1 + ... + Q_k + candidate`).
-   * Null when the queue has no other clean PRs or the candidate already fails against base.
-   */
-  cumulativeQueueEvaluation: MergeEvaluation | null;
-  canEnqueue: boolean;
-  blockingReasons: string[];
+  /** The PRs that will land before the candidate, in order. */
+  queueEntries: QueueEntryCheck[];
+  /** The candidate merged into the branch. */
+  baseEvaluation: MergeEvaluation;
+  /** The candidate merged after the queue. Null when it conflicts with the branch or nothing is ahead of it. */
+  queueEvaluation: MergeEvaluation | null;
 }
 
-const NO_EVALUATION: MergeEvaluation = { status: 'error', reason: 'git_fatal', stderr: 'No evaluation returned' };
-
-const conflictFiles = (evaluation: MergeEvaluation): string => {
-  if (evaluation.status !== 'conflict') return '';
-  const files = new Set(evaluation.conflicts.flatMap((c) => c.paths));
-  return files.size > 0 ? ` in ${[...files].join(', ')}` : '';
-};
+/** A commit with the queue landed up to one entry. */
+interface QueueStep {
+  commit: string;
+  entry: QueueEntryCheck;
+}
 
 /**
- * Checks whether a candidate PR can cleanly enter the active GitHub Merge Queue
- * without conflicting with the base branch, any individual queued PR, or the
- * cumulative combination of all queued PRs (`base + Q_1 + ... + Q_k + candidate`).
+ * Checks whether a PR would still merge when its turn comes: GitHub merges the queue one PR after another, so
+ * the candidate has to merge after all the PRs ahead of it, not only into the branch.
  */
-export async function checkAgainstMergeQueue(
-  options: CheckMergeQueueOptions
-): Promise<MergeQueueCheckReport> {
+export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): Promise<MergeQueueCheckReport> {
   const startTime = Date.now();
-  const timeBudgetMs = options.timeBudgetMs ?? 60_000;
-  const deadlineMs = startTime + timeBudgetMs;
-  const { owner, repo, token, fetch, graphqlEndpoint: endpoint } = options;
 
-  return withTriageSession(options, async (session) => {
-    const { runner, sandbox, git } = session;
-    const mode = options.executionMode ?? git.mode;
+  return withTriageSession(options, async ({ runner, sandbox, gitVersion, load }) => {
+    const { pr: requested, state } = await fetchPullRequest(options, options.prNumber);
+    const branch = options.baseRef?.trim() || requested.baseRefName;
+    const queue = await fetchMergeQueue(options, branch);
+    const mergeMethod = options.mergeMethod ?? queue?.mergeMethod ?? 'merge';
 
-    const fetchedCandidate = await fetchPullRequestByNumber({ owner, repo, token, fetch, endpoint, prNumber: options.prNumber });
-    const branch = options.baseRef?.trim() || fetchedCandidate.baseRefName;
-    const queue = await fetchMergeQueueEntries({ owner, repo, token, fetch, endpoint, branch });
-    const others = queue.entries.filter((e) => e.pr.number !== fetchedCandidate.number);
+    // What is behind the candidate lands after it, and will have to adapt to it
+    const entries = queue?.entries ?? [];
+    const ownIndex = entries.findIndex((entry) => entry.pr.number === requested.number);
+    const ahead = ownIndex === -1 ? entries : entries.slice(0, ownIndex);
 
-    // Only the candidate and the queued PRs are fetched
-    const [candidate, ...queuedPrs] = await session.ingest([fetchedCandidate, ...others.map((e) => e.pr)]);
+    const { prs, bases } = await load([requested, ...ahead.map((entry) => entry.pr)], [branch]);
+    const [candidate, ...queued] = prs;
+    const base = bases.get(branch);
+    if (!base) throw new Error(`Branch "${branch}" does not exist in ${options.owner}/${options.repo}`);
 
-    const revParse = async (rev: string): Promise<string> => {
-      const res = await runner.exec(['rev-parse', '--verify', rev]);
-      if (res.exitCode !== 0) throw new Error(`Failed to resolve base branch "${branch}": ${res.stderr.trim()}`);
-      return res.stdout.trim();
+    const budget = new Budget(options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
+    const coordinator = new BatchMergeCoordinator({ sandbox, attributesFrom: base.sha });
+    const mergeAfter = async (ours: string, pr: PullRequestRef): Promise<MergeEvaluation> => {
+      const labels: [string, string] = [ours === base.sha ? branch : 'the queue', `#${pr.number} (${pr.headRefName})`];
+      const task = { id: 'merge', ours, theirs: pr.headSha, labels };
+      return (await coordinator.evaluateBatch([task], budget.phaseDeadline(1))).get('merge')!;
     };
-    const baseSha = await revParse(`${await session.resolveBaseRef(branch)}^{commit}`);
-    const baseTreeOid = await revParse(`${baseSha}^{tree}`);
 
-    const oidLabels = new Map([candidate, ...queuedPrs].map((pr) => [pr.headSha, `#${pr.number} (${pr.headRefName})`]));
-    const budget = new Budget({ deadlineMs });
-    const refs = new MergeRefs(runner, budget, { mode, baseSha, baseTreeOid, oidLabels });
-    const coordinator = new BatchMergeCoordinator({
-      cwd: sandbox.repoDir,
-      sandbox,
-      oidLabels,
-      timeoutMs: Math.max(1, deadlineMs - Date.now()),
-      deadlineMs,
-    });
-    const evaluate = async (task: Omit<MergeTask, 'id'>): Promise<MergeEvaluation> =>
-      (await coordinator.evaluateBatch([{ id: 'one', ...task }])).get('one') ?? NO_EVALUATION;
+    const blocked: string[] = [];
+    const unknown: string[] = [];
+    const warnings = mergeMethod === 'rebase' ? [REBASE_WARNING] : [];
+    if (state !== 'OPEN') blocked.push(`PR #${candidate.number} is ${state.toLowerCase()}`);
+    if (candidate.draft) {
+      warnings.push(`PR #${candidate.number} is a draft: GitHub will not queue it until it is ready for review.`);
+    }
+    if (branch !== candidate.baseRefName) {
+      warnings.push(`PR #${candidate.number} targets "${candidate.baseRefName}", but it was checked against "${branch}".`);
+    }
 
-    // Phase 1: candidate + queued PRs onto the base (without a forced --merge-base)
-    const phase1 = await coordinator.evaluateBatch(
-      [candidate, ...queuedPrs].map((pr) => ({ id: `base-${pr.number}`, branchA: baseSha, branchB: pr.headSha }))
-    );
-    const candidateBaseEvaluation = phase1.get(`base-${candidate.number}`) ?? NO_EVALUATION;
-    const queueEntries: QueueEntrySummary[] = others.map((entry, i) => ({
-      position: entry.position,
-      state: entry.state,
-      prNumber: entry.pr.number,
-      title: entry.pr.title,
-      headSha: queuedPrs[i].headSha,
-      baseEvaluation: phase1.get(`base-${entry.pr.number}`) ?? NO_EVALUATION,
-    }));
+    // 1. The candidate alone
+    const baseEvaluation = await mergeAfter(base.sha, candidate);
+    if (baseEvaluation.status === 'conflict') {
+      blocked.push(`Conflicts with "${branch}" in ${listFiles(conflictFiles(baseEvaluation))}`);
+    } else if (baseEvaluation.status !== 'clean') {
+      const reasons = isInconclusive(baseEvaluation) ? unknown : blocked;
+      reasons.push(`It could not be merged into "${branch}": ${describeFailure(baseEvaluation)}`);
+    }
 
-    const pairwiseChecks: QueuePairCheck[] = [];
-    const blockingReasons: string[] = [];
-    let cumulativeQueueEvaluation: MergeEvaluation | null = null;
-
-    if (candidateBaseEvaluation.status !== 'clean') {
-      blockingReasons.push(
-        candidateBaseEvaluation.status === 'conflict'
-          ? `PR #${candidate.number} conflicts with base branch "${branch}"`
-          : `PR #${candidate.number} failed base evaluation (${candidateBaseEvaluation.status})`
-      );
-    } else {
-      const label = `#${candidate.number} (${candidate.headRefName})`;
-      oidLabels.set(candidateBaseEvaluation.treeOid, label);
-      const branchB = await refs.for(candidateBaseEvaluation.treeOid);
-
-      const clean = queueEntries.flatMap((e) =>
-        e.baseEvaluation.status === 'clean' ? [{ ...e, treeOid: e.baseEvaluation.treeOid }] : []
-      );
-      for (const e of clean) oidLabels.set(e.treeOid, `#${e.prNumber} (queue #${e.position})`);
-
-      // Phase 2: candidate against each queued PR
-      const tasks: MergeTask[] = [];
-      for (const e of clean) {
-        tasks.push({ id: `pair-${e.prNumber}`, base: refs.base, branchA: await refs.for(e.treeOid), branchB });
+    // 2. The queue, one PR after another
+    const queueEntries: QueueEntryCheck[] = [];
+    const steps: QueueStep[] = [];
+    let tip = base.sha;
+    for (const [i, pr] of queued.entries()) {
+      const { position, state: entryState } = ahead[i];
+      const evaluation = await mergeAfter(tip, pr);
+      const entry: QueueEntryCheck = {
+        position,
+        state: entryState,
+        prNumber: pr.number,
+        title: pr.title,
+        headSha: pr.headSha,
+        evaluation,
+        conflictsWithCandidate: [],
+      };
+      queueEntries.push(entry);
+      if (evaluation.status === 'conflict') {
+        warnings.push(
+          `Queued PR #${pr.number} (position ${position}) conflicts with what is ahead of it: ` +
+            'GitHub will take it out of the queue, so it was left out.'
+        );
+        continue;
       }
-      const pairs = await coordinator.evaluateBatch(tasks);
-      for (const e of clean) {
-        const evaluation = pairs.get(`pair-${e.prNumber}`) ?? NO_EVALUATION;
-        pairwiseChecks.push({ queuePrNumber: e.prNumber, position: e.position, evaluation });
-        if (evaluation.status === 'conflict') {
-          blockingReasons.push(
-            `Conflicts with queued PR #${e.prNumber} (position ${e.position})${conflictFiles(evaluation)}`
-          );
-        } else if (evaluation.status !== 'clean') {
-          blockingReasons.push(`Pairwise evaluation against queued PR #${e.prNumber} failed (${evaluation.status})`);
-        }
+      if (evaluation.status !== 'clean') {
+        unknown.push(`Queued PR #${pr.number} (position ${position}) was not taken into account: ${describeFailure(evaluation)}`);
+        continue;
       }
+      tip = await landPullRequest(runner, mergeMethod, {
+        onto: tip,
+        head: pr.headSha,
+        treeOid: evaluation.treeOid,
+        prNumber: pr.number,
+      });
+      steps.push({ commit: tip, entry });
+    }
 
-      // Phase 3: base + Q_1 + ... + Q_k + candidate (cooperative, non-transitive conflicts)
-      if (clean.length > 0) {
-        let tail = clean[0].treeOid;
-        const tailPrs = [clean[0].prNumber];
-        const tailName = (sep: string) => tailPrs.map((n) => `#${n}`).join(sep);
-        for (const e of clean.slice(1)) {
-          const step = await evaluate({ base: refs.base, branchA: await refs.for(tail), branchB: await refs.for(e.treeOid) });
-          if (step.status !== 'clean') continue;
-          tail = step.treeOid;
-          tailPrs.push(e.prNumber);
-          oidLabels.set(tail, `queue[${tailName('+')}]`);
+    // 3. The candidate after the queue
+    let queueEvaluation: MergeEvaluation | null = null;
+    if (baseEvaluation.status === 'clean' && steps.length > 0) {
+      queueEvaluation = await mergeAfter(tip, candidate);
+      if (queueEvaluation.status === 'conflict') {
+        await findCulprits(coordinator, budget, candidate, steps);
+        const culprits = queueEntries.filter((entry) => entry.conflictsWithCandidate.length > 0);
+        for (const { prNumber, position, conflictsWithCandidate } of culprits) {
+          blocked.push(`Conflicts with queued PR #${prNumber} (position ${position}) in ${listFiles(conflictsWithCandidate)}`);
         }
-        cumulativeQueueEvaluation = await evaluate({ base: refs.base, branchA: await refs.for(tail), branchB });
-        const { status } = cumulativeQueueEvaluation;
-        if (status === 'conflict' && pairwiseChecks.every((p) => p.evaluation.status === 'clean')) {
-          blockingReasons.push(
-            `Cooperative conflict against combined queue (${tailName(' + ')})${conflictFiles(cumulativeQueueEvaluation)}`
-          );
-        } else if (status !== 'clean' && status !== 'conflict') {
-          blockingReasons.push(`Cumulative queue evaluation failed (${status})`);
-        }
+        if (culprits.length === 0) blocked.push(`Conflicts with the queue in ${listFiles(conflictFiles(queueEvaluation))}`);
+      } else if (queueEvaluation.status !== 'clean') {
+        unknown.push(`It could not be merged after the queue: ${describeFailure(queueEvaluation)}`);
       }
     }
 
     return {
-      repo: `${owner}/${repo}`,
+      repo: `${options.owner}/${options.repo}`,
       branch,
-      baseSha,
-      baseTreeOid,
-      gitVersion: git.raw,
-      gitExecutionMode: mode,
+      baseSha: base.sha,
+      toolVersion: readToolVersion(),
+      timestamp: new Date().toISOString(),
+      gitVersion,
+      mergeMethod,
       executionTimeMs: Date.now() - startTime,
-      queueEnabled: queue.enabled,
+      verdict: blocked.length > 0 ? 'blocked' : unknown.length > 0 ? 'unknown' : 'ready',
+      reasons: [...blocked, ...unknown],
+      partial: unknown.length > 0,
+      warnings,
       candidate,
-      candidateBaseEvaluation,
-      candidateIsNoOp:
-        candidateBaseEvaluation.status === 'clean' && candidateBaseEvaluation.treeOid === baseTreeOid,
-      alreadyInQueue: others.length < queue.entries.length,
+      candidateIsNoOp: baseEvaluation.status === 'clean' && baseEvaluation.treeOid === base.treeOid,
+      queueEnabled: queue !== null,
+      alreadyInQueue: ownIndex !== -1,
       queueEntries,
-      pairwiseChecks,
-      cumulativeQueueEvaluation,
-      canEnqueue:
-        candidateBaseEvaluation.status === 'clean' &&
-        pairwiseChecks.every((p) => p.evaluation.status === 'clean') &&
-        (cumulativeQueueEvaluation === null || cumulativeQueueEvaluation.status === 'clean'),
-      blockingReasons,
+      baseEvaluation,
+      queueEvaluation,
     };
   });
+}
+
+/** Finds which queued PRs bring the conflicts in, by merging the candidate after every step of the queue. */
+async function findCulprits(
+  coordinator: BatchMergeCoordinator,
+  budget: Budget,
+  candidate: PullRequestRef,
+  steps: QueueStep[]
+): Promise<void> {
+  const evaluations = await coordinator.evaluateBatch(
+    steps.map(({ commit }) => ({ id: commit, ours: commit, theirs: candidate.headSha })),
+    budget.phaseDeadline(1)
+  );
+  let known: string[] = [];
+  for (const { commit, entry } of steps) {
+    const evaluation = evaluations.get(commit)!;
+    if (evaluation.status !== 'clean' && evaluation.status !== 'conflict') continue;
+    const files = conflictFiles(evaluation);
+    entry.conflictsWithCandidate = files.filter((file) => !known.includes(file));
+    known = files;
+  }
 }

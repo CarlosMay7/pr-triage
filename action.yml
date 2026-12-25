@@ -1,5 +1,5 @@
 name: 'PR Triage'
-description: 'Diagnose cross-PR conflicts, no-op/duplicate/subsumed PRs, stale CI, and merge trains using isolated Git merge-ort analysis.'
+description: 'Finds the conflicts between open pull requests, and checks that a pull request will still merge after the merge queue.'
 author: 'Carlos May'
 
 branding:
@@ -8,103 +8,93 @@ branding:
 
 inputs:
   mode:
-    description: 'Execution mode: "analyze" (full open PR queue) or "check-queue" (pre-check a single PR against active Merge Queue).'
-    required: false
+    description: '"analyze" (all the open pull requests) or "check-queue" (one pull request against the merge queue).'
     default: 'analyze'
-  pr-number:
-    description: 'Candidate PR number to check against the Merge Queue (required when mode is "check-queue").'
-    required: false
-    default: ''
-  fail-on-blocked:
-    description: 'In check-queue mode, exit with code 1 when the PR conflicts with base or queued PRs.'
-    required: false
-    default: 'true'
   token:
-    description: 'GitHub token with contents:read and pull-requests:read (add pull-requests:write only if post-comment is true).'
-    required: false
+    description: 'GitHub token that can read the contents and the pull requests. post-comment also needs pull-requests: write.'
     default: ${{ github.token }}
   repository:
-    description: 'Target repository in owner/repo format.'
-    required: false
+    description: 'Repository, as owner/repo. It has to be the one that is checked out.'
     default: ${{ github.repository }}
+  working-directory:
+    description: 'Path of the checkout.'
+    default: '.'
   base-branches:
-    description: 'Optional comma-separated list of base branch names to analyze.'
-    required: false
+    description: 'Base branches, separated by commas. Empty: all of them (check-queue: the one of the pull request, and it only accepts one).'
     default: ''
-  stale-threshold:
-    description: 'Number of commits behind base (or last CI base) before marking a PR stale.'
-    required: false
-    default: '10'
-  max-files-per-pr:
-    description: 'Maximum changed files per PR before skipping pairwise cross-evaluation.'
-    required: false
-    default: '500'
+  merge-method:
+    description: 'How the pull requests will be merged: merge, squash or rebase. Empty: merge (check-queue: the one of the queue).'
+    default: ''
   time-budget-ms:
-    description: 'Overall time budget in milliseconds before returning a partial report.'
-    required: false
-    default: '60000'
-  ignore-hot-files:
-    description: 'Optional comma-separated glob patterns of hot files to ignore during pruning.'
-    required: false
-    default: ''
+    description: 'Time limit for the merges, in milliseconds. The downloads are not included.'
+    default: '300000'
   write-summary:
-    description: 'Write the Markdown triage report to GITHUB_STEP_SUMMARY (max 1 MiB UTF-8).'
-    required: false
+    description: 'Write the report to the summary of the job.'
     default: 'true'
   post-comment:
-    description: 'Create or update a sticky PR comment (<!-- pr-triage-report -->) with the Markdown report (max 65,536 chars).'
-    required: false
+    description: 'Post the report as a comment, which is updated in the next runs.'
     default: 'false'
   comment-pr-number:
-    description: 'Pull request / issue number to post the sticky comment on (required when post-comment is true).'
-    required: false
+    description: 'Pull request or issue for the comment. Required by post-comment (check-queue: pr-number is used by default).'
     default: ''
-  working-directory:
-    description: 'Path to the checked-out Git repository.'
-    required: false
-    default: '.'
+  stale-threshold:
+    description: 'analyze: commits behind the base branch to mark a pull request as stale.'
+    default: '10'
+  max-files-per-pr:
+    description: 'analyze: pull requests that change more files are not compared with the others.'
+    default: '500'
+  ignore-hot-files:
+    description: 'analyze: globs of files, separated by commas. The conflicts that are only in them are listed apart.'
+    default: ''
+  pr-number:
+    description: 'check-queue: pull request to check. Required.'
+    default: ''
+  fail-on-blocked:
+    description: 'check-queue: fail unless the verdict is "ready".'
+    default: 'true'
 
 outputs:
   partial:
-    description: 'Whether the analysis stopped early due to the time budget (true or false).'
+    description: 'true when something could not be evaluated.'
     value: ${{ steps.triage.outputs.partial }}
+  report-path:
+    description: 'Path of the JSON report.'
+    value: ${{ steps.triage.outputs.report-path }}
   total-prs:
-    description: 'Total number of open PRs analyzed across all base branches.'
+    description: 'Pull requests that were analyzed (check-queue: the candidate and the ones ahead of it).'
     value: ${{ steps.triage.outputs.total-prs }}
   base-conflicts:
-    description: 'Number of PRs that conflict directly with their base branch.'
+    description: 'Pull requests that conflict with their base branch.'
     value: ${{ steps.triage.outputs.base-conflicts }}
   cross-conflicts:
-    description: 'Number of PR pairs with cross-PR merge conflicts.'
+    description: 'Pairs of pull requests that conflict (check-queue: queued pull requests that conflict with the candidate).'
     value: ${{ steps.triage.outputs.cross-conflicts }}
   merge-trains:
-    description: 'Total number of candidate merge trains computed.'
+    description: 'analyze: number of merge trains.'
     value: ${{ steps.triage.outputs.merge-trains }}
-  report-path:
-    description: 'Path to the generated JSON report file.'
-    value: ${{ steps.triage.outputs.report-path }}
+  verdict:
+    description: 'check-queue: "ready", "blocked", or "unknown" when something could not be evaluated.'
+    value: ${{ steps.triage.outputs.verdict }}
   can-enqueue:
-    description: 'In check-queue mode, whether the candidate PR can cleanly enter the Merge Queue (true or false).'
+    description: 'check-queue: true only when the verdict is "ready".'
     value: ${{ steps.triage.outputs.can-enqueue }}
 
 runs:
   using: 'composite'
   steps:
-    - name: Ensure Node.js 22
-      uses: actions/setup-node@v4
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
       with:
         node-version: '22'
+        package-manager-cache: false
 
-    - name: Build pr-triage (when running from source without dist/)
+    - name: Build pr-triage
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        if [ ! -f "$ACTION_PATH/dist/action/index.js" ]; then
-          cd "$ACTION_PATH"
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build
-        fi
+        cd "$ACTION_PATH"
+        [ -f dist/action/index.js ] || { npm ci --include=dev --ignore-scripts --no-audit --no-fund && npm run build; }
 
     - id: triage
       name: Run pr-triage
@@ -112,17 +102,18 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_MODE: ${{ inputs.mode }}
-        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
-        INPUT_FAIL_ON_BLOCKED: ${{ inputs.fail-on-blocked }}
         INPUT_TOKEN: ${{ inputs.token }}
         INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_BASE_BRANCHES: ${{ inputs.base-branches }}
-        INPUT_STALE_THRESHOLD: ${{ inputs.stale-threshold }}
-        INPUT_MAX_FILES_PER_PR: ${{ inputs.max-files-per-pr }}
+        INPUT_MERGE_METHOD: ${{ inputs.merge-method }}
         INPUT_TIME_BUDGET_MS: ${{ inputs.time-budget-ms }}
-        INPUT_IGNORE_HOT_FILES: ${{ inputs.ignore-hot-files }}
         INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
         INPUT_POST_COMMENT: ${{ inputs.post-comment }}
         INPUT_COMMENT_PR_NUMBER: ${{ inputs.comment-pr-number }}
-        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_STALE_THRESHOLD: ${{ inputs.stale-threshold }}
+        INPUT_MAX_FILES_PER_PR: ${{ inputs.max-files-per-pr }}
+        INPUT_IGNORE_HOT_FILES: ${{ inputs.ignore-hot-files }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_FAIL_ON_BLOCKED: ${{ inputs.fail-on-blocked }}
       run: node "$ACTION_PATH/dist/action/index.js"

@@ -1,14 +1,11 @@
-export * from './types.js';
-export * from './core/git-sandbox.js';
-export * from './core/git-runner.js';
-export * from './core/binary-parser.js';
-export * from './core/batch-merge.js';
-export * from './core/pruner.js';
-export * from './core/train-grouper.js';
-export * from './core/analyzer.js';
-export * from './formatters/markdown.js';
-export * from './formatters/console.js';
-export * from './github/index.js';
-export * from './triage.js';
-export * from './merge-queue.js';
-export * from './formatters/merge-queue.js';
+export { runTriage, type RunTriageOptions } from './triage.js';
+export {
+  checkAgainstMergeQueue,
+  type CheckMergeQueueOptions,
+  type MergeQueueCheckReport,
+  type QueueEntryCheck,
+  type QueueVerdict,
+} from './merge-queue.js';
+export { formatMergeQueueConsole, formatTriageConsole } from './formatters/console.js';
+export { formatMergeQueueMarkdown, formatTriageMarkdown } from './formatters/markdown.js';
+export type * from './types.js';

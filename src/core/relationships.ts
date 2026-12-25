@@ -3,98 +3,83 @@ import type { Budget } from './budget.js';
 import { mapWithConcurrency } from './concurrency.js';
 import type { GitRunner } from './git-runner.js';
 
-const MAX_COMMITS_FOR_ANCESTRY_SET = 5000;
+const MAX_COMMITS_TO_LIST = 5000;
 
 export interface RelationshipInput {
-  prs: PullRequestRef[];
-  diagnostics: Map<number, PRDiagnostics>;
-  cleanTrees: Map<number, string>;
-  /** PRs whose ahead/behind counts are trustworthy. */
-  counted: Set<number>;
+  /** The PRs of one base branch. Their relationships are written here. */
+  diagnostics: PRDiagnostics[];
+  /** Every open PR: the parent of a stacked PR targets another base branch. */
+  openPrs: readonly PullRequestRef[];
   baseSha: string;
-  baseTreeOid: string;
   upstreamRepo: string;
   concurrency: number;
 }
 
-/** Fills stackedOnPR, identicalTreePRs and includesCommitsOfPRs (RFC §5.1 precedence). */
+/** Fills stackedOnPR, identicalTreePRs and includesCommitsOfPRs. */
 export async function linkRelatedPrs(runner: GitRunner, budget: Budget, input: RelationshipInput): Promise<void> {
-  const { prs, diagnostics, cleanTrees, baseTreeOid, upstreamRepo } = input;
-  for (const pr of prs) {
-    const diag = diagnostics.get(pr.number)!;
-    const parent = prs.find(
-      (o) => o.number !== pr.number && pr.baseRefName === o.headRefName && o.headRepo === upstreamRepo
-    );
-    if (parent) diag.stackedOnPR = parent.number;
+  const { diagnostics, openPrs, upstreamRepo } = input;
 
-    const tree = cleanTrees.get(pr.number);
-    if (tree && tree !== baseTreeOid) {
-      diag.identicalTreePRs = prs
-        .filter((o) => o.number !== pr.number && cleanTrees.get(o.number) === tree)
-        .map((o) => o.number);
-    }
+  // Forks may use the same branch names, so only branches of the repository itself can be a base
+  const isUpstream = (pr: PullRequestRef) => pr.headRepo.toLowerCase() === upstreamRepo.toLowerCase();
+  const prByBranch = new Map(openPrs.filter(isUpstream).map((pr) => [pr.headRefName, pr.number]));
+  const prsByTree = new Map<string, number[]>();
+  for (const { prNumber, baseEvaluation, isNoOp } of diagnostics) {
+    if (baseEvaluation.status !== 'clean' || isNoOp) continue;
+    const { treeOid } = baseEvaluation;
+    prsByTree.set(treeOid, [...(prsByTree.get(treeOid) ?? []), prNumber]);
   }
 
-  const cleanByBase = new Map<string, PullRequestRef[]>();
-  for (const pr of prs) {
-    if (!cleanTrees.has(pr.number)) continue;
-    cleanByBase.set(pr.baseRefName, [...(cleanByBase.get(pr.baseRefName) ?? []), pr]);
+  for (const diag of diagnostics) {
+    diag.stackedOnPR = prByBranch.get(diag.baseRefName);
+    if (diag.baseEvaluation.status !== 'clean') continue;
+    const sameTree = prsByTree.get(diag.baseEvaluation.treeOid) ?? [];
+    diag.identicalTreePRs = sameTree.filter((n) => n !== diag.prNumber);
   }
-  for (const group of cleanByBase.values()) {
-    await linkAncestry(runner, budget, input, group);
-  }
+
+  await linkAncestry(runner, budget, input);
 }
 
 /**
- * Ancestry inside one base branch. `rev-list base..head` is read at most once per PR, so checking a pair is an
- * in-memory lookup; `merge-base --is-ancestor` is only the fallback for PRs without a usable commit set.
+ * Finds the PRs that contain all commits of another one. `rev-list base..head` is read at most once per PR,
+ * so comparing a pair is a lookup; `merge-base --is-ancestor` is only used when that is not enough.
  */
 async function linkAncestry(
   runner: GitRunner,
   budget: Budget,
-  { diagnostics, counted, baseSha, concurrency }: RelationshipInput,
-  group: PullRequestRef[]
+  { diagnostics, baseSha, concurrency }: RelationshipInput
 ): Promise<void> {
-  const ahead = (pr: PullRequestRef) => diagnostics.get(pr.number)!.commitsAheadOfBase;
-  const minAhead = Math.min(...group.filter((pr) => counted.has(pr.number) && ahead(pr) > 0).map(ahead));
+  const clean = diagnostics.filter((d) => d.baseEvaluation.status === 'clean');
+  const minAhead = Math.min(...clean.map((d) => d.commitsAheadOfBase || Number.POSITIVE_INFINITY));
 
-  const commitSets = new Map<number, Set<string>>();
-  const needSet = group.filter(
-    (pr) => counted.has(pr.number) && ahead(pr) > minAhead && ahead(pr) <= MAX_COMMITS_FOR_ANCESTRY_SET
-  );
-  await mapWithConcurrency(needSet, concurrency, async (pr) => {
-    const res = await budget.run((timeout) => runner.exec(['rev-list', `${baseSha}..${pr.headSha}`], { timeout }));
-    if (res?.exitCode === 0) commitSets.set(pr.number, new Set(res.stdout.split(/\r?\n/).filter(Boolean)));
+  const commits = new Map<PRDiagnostics, Set<string>>();
+  await mapWithConcurrency(clean, concurrency, async (diag) => {
+    const ahead = diag.commitsAheadOfBase;
+    if (ahead === null || ahead <= minAhead || ahead > MAX_COMMITS_TO_LIST) return;
+    const res = await budget.run((timeout) => runner.exec(['rev-list', `${baseSha}..${diag.headSha}`], { timeout }));
+    if (res?.exitCode === 0) commits.set(diag, new Set(res.stdout.split('\n').filter(Boolean)));
   });
 
-  /** true / false when it can be decided in memory, undefined when git has to be asked. */
-  const includes = (ancestor: PullRequestRef, descendant: PullRequestRef): boolean | undefined => {
-    if (!counted.has(ancestor.number) || !counted.has(descendant.number)) return undefined;
-    if (ahead(ancestor) > 0) {
-      if (ahead(descendant) <= ahead(ancestor)) return false;
-      return commitSets.get(descendant.number)?.has(ancestor.headSha);
+  /** Undefined when git has to be asked. */
+  const includes = (descendant: PRDiagnostics, ancestor: PRDiagnostics): boolean | undefined => {
+    const [aheadDescendant, aheadAncestor] = [descendant.commitsAheadOfBase, ancestor.commitsAheadOfBase];
+    if (aheadDescendant === null || aheadAncestor === null) return undefined;
+    if (aheadAncestor > 0) {
+      return aheadDescendant > aheadAncestor ? commits.get(descendant)?.has(ancestor.headSha) : false;
     }
-    if (ancestor.headSha === baseSha) return diagnostics.get(descendant.number)!.commitsBehindBase === 0;
-    return undefined;
+    return ancestor.headSha === baseSha ? descendant.commitsBehindBase === 0 : undefined;
   };
 
-  const askGit: Array<[ancestor: PullRequestRef, descendant: PullRequestRef]> = [];
-  for (let i = 0; i < group.length; i++) {
-    for (let j = i + 1; j < group.length; j++) {
-      if (group[i].headSha === group[j].headSha) continue;
-      for (const [ancestor, descendant] of [[group[j], group[i]], [group[i], group[j]]]) {
-        const diag = diagnostics.get(descendant.number)!;
-        if (diag.stackedOnPR === ancestor.number) continue;
-        const known = includes(ancestor, descendant);
-        if (known) diag.includesCommitsOfPRs.push(ancestor.number);
-        else if (known === undefined) askGit.push([ancestor, descendant]);
-      }
+  const pairs = clean.flatMap((descendant) =>
+    clean.filter((ancestor) => ancestor.headSha !== descendant.headSha).map((ancestor) => ({ descendant, ancestor }))
+  );
+  await mapWithConcurrency(pairs, concurrency, async ({ descendant, ancestor }) => {
+    let isIncluded = includes(descendant, ancestor);
+    if (isIncluded === undefined) {
+      const args = ['merge-base', '--is-ancestor', ancestor.headSha, descendant.headSha];
+      const res = await budget.run((timeout) => runner.exec(args, { timeout }));
+      isIncluded = res?.exitCode === 0;
     }
-  }
-  await mapWithConcurrency(askGit, concurrency, async ([ancestor, descendant]) => {
-    const res = await budget.run((timeout) =>
-      runner.exec(['merge-base', '--is-ancestor', ancestor.headSha, descendant.headSha], { timeout })
-    );
-    if (res?.exitCode === 0) diagnostics.get(descendant.number)!.includesCommitsOfPRs.push(ancestor.number);
+    if (isIncluded) descendant.includesCommitsOfPRs.push(ancestor.prNumber);
   });
+  for (const { includesCommitsOfPRs } of clean) includesCommitsOfPRs.sort((a, b) => a - b);
 }

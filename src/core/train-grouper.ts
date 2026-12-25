@@ -1,208 +1,83 @@
 import * as crypto from 'node:crypto';
-import { MergeEvaluation, MergeTrainCandidate, PairRecord } from '../types.js';
-import { BatchMergeCoordinator } from './batch-merge.js';
-import { Budget } from './budget.js';
-import { GitExecutionMode, GitRunner } from './git-runner.js';
-import { GitSandbox } from './git-sandbox.js';
-import { MergeRefs } from './merge-refs.js';
+import type { MergeMethod, MergeTrainCandidate, PairRecord } from '../types.js';
+import type { BatchMergeCoordinator } from './batch-merge.js';
+import { GitTimeoutError, type Budget } from './budget.js';
+import type { GitRunner } from './git-runner.js';
+import { landPullRequest } from './landing.js';
+import type { PathProfile } from './pruner.js';
 
-export interface TrainGrouperOptions {
-  /** When true (and prHeadShas are supplied), verifies final trains via real sequential commits. */
-  verifyWithRealCommitChain?: boolean;
-  executionMode?: GitExecutionMode;
-  timeoutMs?: number;
-  concurrency?: number;
-  deadlineMs?: number;
-  now?: () => number;
-  onBudgetExceeded?: () => void;
+export interface TrainInput {
+  /** PRs that merge cleanly into the base on their own, in the order to try them. */
+  prs: Array<{ number: number; headSha: string; treeOid: string; profile?: PathProfile }>;
+  pairs: PairRecord[];
+  baseSha: string;
+  mergeMethod: MergeMethod;
 }
 
-export interface RealCommitChainVerificationResult {
-  verified: boolean;
-  treeOid?: string;
-  failedAtPr?: number;
-  evaluation?: MergeEvaluation;
+interface Train {
+  prNumbers: number[];
+  /** Commit with every PR of the train landed. */
+  tip: string;
+  treeOid: string;
+  files: Set<string>;
 }
 
-const trainId = (prs: number[]): string =>
-  'train-' + crypto.createHash('sha256').update(prs.join(',')).digest('hex').slice(0, 8);
-
-export class MergeTrainGrouper {
-  constructor(
-    private readonly runner: GitRunner,
-    private readonly sandbox: GitSandbox,
-    private readonly options: TrainGrouperOptions = {}
-  ) {}
-
-  /**
-   * Partitions compatible PRs into candidate merge trains and validates each train
-   * via cumulative sequential 3-way merges to eliminate cooperative non-transitive conflicts.
-   */
-  public async computeMergeTrains(params: {
-    baseRefName: string;
-    baseSha: string;
-    baseTreeOid: string;
-    prNumbers: number[];
-    prTrees: Map<number, string>;
-    prHeadShas?: Map<number, string>;
-    prModifiedFiles?: Map<number, string[]>;
-    pairMatrix: PairRecord[];
-  }): Promise<MergeTrainCandidate[]> {
-    const { baseRefName, baseSha, baseTreeOid, prNumbers, prTrees, prHeadShas, pairMatrix } = params;
-    if (prNumbers.length === 0) return [];
-
-    // Validate every requested PR has a projected tree OID before running merges
-    for (const pr of prNumbers) {
-      if (!prTrees.has(pr)) {
-        throw new Error(`Missing projected tree OID for PR #${pr}`);
-      }
+/**
+ * Groups PRs that can land one after another. Each PR joins the first train it really merges into, on top of
+ * everything already there: compatible pairs are not enough, because two PRs can empty a directory together
+ * where a third one adds a file.
+ *
+ * PRs left when the time runs out are returned in `unplaced`.
+ */
+export async function groupIntoTrains(
+  runner: GitRunner,
+  coordinator: BatchMergeCoordinator,
+  budget: Budget,
+  { prs, pairs, baseSha, mergeMethod }: TrainInput
+): Promise<{ trains: MergeTrainCandidate[]; unplaced: number[] }> {
+  const incompatible = new Set<string>();
+  for (const { prA, prB, status } of pairs) {
+    if (status.state === 'skipped' || status.evaluation.status !== 'clean') {
+      incompatible.add(`${prA}-${prB}`).add(`${prB}-${prA}`);
     }
+  }
 
-    const executionMode: GitExecutionMode =
-      this.options.executionMode ?? (await this.runner.getVersion()).mode;
+  const trains: Train[] = [];
+  let placed = 0;
+  for (const pr of prs) {
+    const files = pr.profile?.changedFiles ?? new Set();
+    const isPlaced = await budget.run(async (timeout) => {
+      const land = (onto: string, treeOid: string) =>
+        landPullRequest(runner, mergeMethod, { onto, head: pr.headSha, treeOid, prNumber: pr.number }, timeout);
 
-    // 1. Build Conflict Graph: treat non-clean evaluations (conflict/error/timeout)
-    //    and skipped pairs (mega_pr/time_budget_exceeded) as incompatible
-    const conflictSet = new Set<string>();
-    for (const record of pairMatrix) {
-      if (
-        (record.status.state === 'evaluated' && record.status.evaluation.status !== 'clean') ||
-        record.status.state === 'skipped'
-      ) {
-        conflictSet.add(this.pairKey(record.prA, record.prB));
+      for (const train of trains) {
+        if (train.prNumbers.some((n) => incompatible.has(`${n}-${pr.number}`))) continue;
+        const step = [{ id: 'step', ours: train.tip, theirs: pr.headSha }];
+        // A share of the time, so that one slow merge cannot use it all
+        const result = (await coordinator.evaluateBatch(step, budget.phaseDeadline(0.25))).get('step')!;
+        if (budget.exceeded()) throw new GitTimeoutError('No time left to build the trains');
+        if (result.status !== 'clean') continue;
+        train.tip = await land(train.tip, result.treeOid);
+        train.treeOid = result.treeOid;
+        train.prNumbers.push(pr.number);
+        for (const file of files) train.files.add(file);
+        return true;
       }
-    }
-
-    // 2. Greedy Graph Coloring / Partitioning
-    // Sort PRs deterministically
-    const sortedPrs = [...prNumbers].sort((a, b) => a - b);
-    const tentativeTrains: number[][] = [];
-
-    for (const pr of sortedPrs) {
-      let placed = false;
-      for (const train of tentativeTrains) {
-        // Check if `pr` conflicts with any PR already in this train
-        const hasConflict = train.some((existing) => conflictSet.has(this.pairKey(existing, pr)));
-        if (!hasConflict) {
-          train.push(pr);
-          placed = true;
-          break;
-        }
-      }
-      if (!placed) {
-        tentativeTrains.push([pr]);
-      }
-    }
-
-    // 3. Cumulative Sequential Verification:
-    // T^(1) = T_1
-    // T^(j) = merge(baseTree, T^(j-1), T_j)
-    // If conflict detected, expel pr_j from train to handle non-transitivity
-    const { timeoutMs, deadlineMs, now, concurrency, onBudgetExceeded } = this.options;
-    const budget = new Budget({ deadlineMs, timeoutMs, now, onExceeded: onBudgetExceeded });
-    const refs = new MergeRefs(this.runner, budget, { mode: executionMode, baseSha, baseTreeOid });
-    const coordinator = new BatchMergeCoordinator({
-      cwd: this.sandbox.repoDir,
-      sandbox: this.sandbox,
-      timeoutMs,
-      concurrency,
-      deadlineMs,
-      now,
+      const tip = await land(baseSha, pr.treeOid);
+      trains.push({ prNumbers: [pr.number], tip, treeOid: pr.treeOid, files: new Set(files) });
+      return true;
     });
-
-    const verifiedTrains: Array<{ prs: number[]; treeOid: string }> = [];
-    const expelledPrs: number[] = [];
-    for (const train of tentativeTrains) {
-      const verified = { prs: [train[0]], treeOid: prTrees.get(train[0])! };
-      verifiedTrains.push(verified);
-      for (let i = 1; i < train.length; i++) {
-        const step = await budget.run(async () => {
-          const id = `cum-${train[i]}`;
-          const task = {
-            id,
-            base: refs.base,
-            branchA: await refs.for(verified.treeOid),
-            branchB: await refs.for(prTrees.get(train[i])!),
-          };
-          return (await coordinator.evaluateBatch([task], deadlineMs)).get(id);
-        });
-        if (!step || step.status === 'timeout') {
-          budget.markExceeded();
-          expelledPrs.push(...train.slice(i));
-          break;
-        }
-        if (step.status === 'clean') {
-          verified.prs.push(train[i]);
-          verified.treeOid = step.treeOid;
-        } else {
-          expelledPrs.push(train[i]); // cooperative conflict
-        }
-      }
-    }
-    // Every expelled PR travels alone
-    for (const pr of expelledPrs) verifiedTrains.push({ prs: [pr], treeOid: prTrees.get(pr)! });
-
-    const candidates: MergeTrainCandidate[] = [];
-    for (const { prs, treeOid } of verifiedTrains) {
-      candidates.push({
-        groupId: trainId(prs),
-        baseRefName,
-        orderedPrNumbers: prs,
-        combinedTreeOid: treeOid,
-        verifiedByRealCommitChain:
-          this.options.verifyWithRealCommitChain && prHeadShas
-            ? (await this.verifyWithRealCommitChain(baseSha, prs, prHeadShas)).verified
-            : false,
-        touchedFilesCount: new Set(prs.flatMap((pr) => params.prModifiedFiles?.get(pr) ?? [])).size,
-      });
-    }
-    return candidates;
+    if (!isPlaced) break;
+    placed += 1;
   }
 
-  /**
-   * Verifies a candidate merge train by chaining real sequential commits
-   * (`merge-tree` without forced `--merge-base` against each PR's real head commit,
-   * advancing via 2-parent `commit-tree` merges inside the sandbox).
-   */
-  public async verifyWithRealCommitChain(
-    baseSha: string,
-    orderedPrNumbers: number[],
-    prHeadShas: Map<number, string>,
-    timeoutMs = this.options.timeoutMs,
-    deadlineMs = this.options.deadlineMs
-  ): Promise<RealCommitChainVerificationResult> {
-    if (orderedPrNumbers.length === 0) return { verified: false };
-    const { now, concurrency, onBudgetExceeded } = this.options;
-    const budget = new Budget({ deadlineMs, timeoutMs, now, onExceeded: onBudgetExceeded });
-    const coordinator = new BatchMergeCoordinator({
-      cwd: this.sandbox.repoDir,
-      sandbox: this.sandbox,
-      timeoutMs,
-      concurrency,
-      deadlineMs,
-      now,
-    });
-
-    let tip = baseSha;
-    let treeOid: string | undefined;
-    for (const prNum of orderedPrNumbers) {
-      const head = prHeadShas.get(prNum);
-      if (!head) return { verified: false, failedAtPr: prNum };
-      const evaluation: MergeEvaluation = (await budget.run(async (timeout) => {
-        const step = (await coordinator.evaluateBatch([{ id: 'step', branchA: tip, branchB: head }], deadlineMs)).get('step')!;
-        if (step.status === 'clean' && prNum !== orderedPrNumbers.at(-1)) {
-          tip = await this.runner.commitTree(step.treeOid, [tip, head], `triage-train-merge #${prNum}`, timeout);
-        }
-        return step;
-      })) ?? { status: 'timeout', timeoutMs: timeoutMs ?? 0 };
-      if (evaluation.status === 'timeout') budget.markExceeded();
-      if (evaluation.status !== 'clean') return { verified: false, failedAtPr: prNum, evaluation };
-      treeOid = evaluation.treeOid;
-    }
-    return { verified: true, treeOid };
-  }
-
-  private pairKey(prA: number, prB: number): string {
-    return prA < prB ? `${prA}-${prB}` : `${prB}-${prA}`;
-  }
+  return {
+    trains: trains.map((train) => ({
+      groupId: `train-${crypto.createHash('sha256').update(train.prNumbers.join(',')).digest('hex').slice(0, 8)}`,
+      orderedPrNumbers: train.prNumbers,
+      combinedTreeOid: train.treeOid,
+      touchedFilesCount: train.files.size,
+    })),
+    unplaced: prs.slice(placed).map((pr) => pr.number),
+  };
 }

@@ -1,71 +1,121 @@
-import { assertValidGitRef } from './core/batch-merge.js';
-import { GitRunner, type GitVersionInfo } from './core/git-runner.js';
+import type { BaseBranch } from './core/analyzer.js';
+import { GitRunner } from './core/git-runner.js';
 import { GitSandbox } from './core/git-sandbox.js';
-import { cleanupRefs, ingestRefs, type RefMismatch } from './github/index.js';
+import type { GitHubClient } from './github/api.js';
+import { GitRemote } from './github/remote.js';
+import { mayBeGitHub } from './github/repository.js';
 import type { PullRequestRef } from './types.js';
 
 export interface SessionOptions {
-  /** Local repository directory (defaults to process.cwd()). */
+  owner: string;
+  repo: string;
+  /** Any directory of the local clone (defaults to process.cwd()). */
   repoDir?: string;
-  /** Git remote name to fetch PR refs from (defaults to 'origin'). */
+  /** Remote that points to owner/repo (defaults to 'origin'). */
   remote?: string;
-  /** Enable CI mode (unshallows shallow checkouts with --filter=blob:none). */
+  /** Completes a shallow clone first. It changes the clone, so it is meant for CI checkouts. */
   ciMode?: boolean;
-  /** Optional callback notified when a force-push mismatch is detected during ref ingestion. */
-  onRefMismatches?: (mismatches: RefMismatch[]) => void;
 }
 
 /** Everything a mode needs from Git, valid only while its callback runs. */
 export interface TriageSession {
   runner: GitRunner;
   sandbox: GitSandbox;
-  git: GitVersionInfo;
-  /** Fetches the PR heads and returns the PRs with the SHAs that were really fetched. */
-  ingest(prs: PullRequestRef[]): Promise<PullRequestRef[]>;
-  /** Ref to use for a base branch: the local branch if there is one, else the remote-tracking one. */
-  resolveBaseRef(branch: string): Promise<string>;
+  gitVersion: string;
+  /**
+   * Downloads the PRs and the current tip of the base branches. Returns the PRs with the heads that were
+   * really downloaded, and the bases that exist on the remote.
+   */
+  load(prs: PullRequestRef[], baseRefNames: string[]): Promise<{ prs: PullRequestRef[]; bases: Map<string, BaseBranch> }>;
 }
 
-/** Opens an isolated session, runs `mode` in it and always cleans up refs and temporary objects. */
+/**
+ * Runs one mode against an isolated view of the clone. New objects go to a temporary store that is deleted at
+ * the end, and nothing is written to the clone, so there is nothing to repair if the process dies.
+ */
 export async function withTriageSession<T>(
-  options: SessionOptions,
+  options: SessionOptions & Pick<GitHubClient, 'graphqlUrl'>,
   mode: (session: TriageSession) => Promise<T>
 ): Promise<T> {
-  const repoDir = options.repoDir ?? process.cwd();
-  const remote = options.remote ?? 'origin';
-  const sandbox = new GitSandbox({ repoDir });
-  const runner = new GitRunner(repoDir, sandbox);
-  let failed = true;
+  const sandbox = new GitSandbox(options.repoDir ?? process.cwd());
+  const onSignal = (signal: NodeJS.Signals): void => {
+    sandbox.dispose();
+    // This handler has just been removed: without others, sending the signal again ends the process as usual
+    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+  };
+  process.once('SIGINT', onSignal).once('SIGTERM', onSignal);
 
   try {
-    const result = await mode({
+    const runner = new GitRunner(sandbox);
+    const gitVersion = await runner.getVersion();
+    const remote = new GitRemote(runner, options.remote ?? 'origin');
+    await checkRepository(remote, options);
+    if (await remote.isShallow()) {
+      if (!options.ciMode) {
+        throw new Error(
+          'This clone is shallow: without all the history, the result of a merge can be wrong. ' +
+            'Run `git fetch --unshallow`, or use --ci to do it automatically.'
+        );
+      }
+      await remote.unshallow();
+    }
+
+    return await mode({
       runner,
       sandbox,
-      git: await runner.getVersion(),
-      async ingest(prs) {
-        const { mismatches, refs } = await ingestRefs(runner, prs, { remote, ciMode: options.ciMode ?? false });
-        if (mismatches.length === 0) return prs;
-        options.onRefMismatches?.(mismatches);
-        return prs.map((pr) => ({ ...pr, headSha: refs.get(pr.number) ?? pr.headSha }));
-      },
-      async resolveBaseRef(branch) {
-        assertValidGitRef(branch, 'baseRefName');
-        assertValidGitRef(remote, 'remote');
-        for (const ref of [branch, `refs/remotes/${remote}/${branch}`]) {
-          if ((await runner.exec(['rev-parse', '--verify', `${ref}^{commit}`])).exitCode === 0) return ref;
+      gitVersion,
+      async load(prs, baseRefNames) {
+        const tips = await remote.branchTips(baseRefNames);
+        const loaded = await downloadHeads(remote, prs, [...tips.values()]);
+        const bases = new Map<string, BaseBranch>();
+        for (const [refName, sha] of tips) {
+          const res = await runner.exec(['rev-parse', '--verify', `${sha}^{tree}`]);
+          if (res.exitCode !== 0) throw new Error(`Could not read "${refName}": ${res.stderr.trim()}`);
+          bases.set(refName, { refName, sha, treeOid: res.stdout.trim() });
         }
-        return branch;
+        return { prs: loaded, bases };
       },
     });
-    failed = false;
-    return result;
   } finally {
-    try {
-      await cleanupRefs(runner);
-    } catch (cleanupErr) {
-      if (!failed) throw cleanupErr;
-    } finally {
-      sandbox.dispose();
-    }
+    process.off('SIGINT', onSignal).off('SIGTERM', onSignal);
+    sandbox.dispose();
+  }
+}
+
+/** The PRs of one repository and the branches of another one, like a fork, would give wrong verdicts. */
+async function checkRepository(
+  remote: GitRemote,
+  options: SessionOptions & Pick<GitHubClient, 'graphqlUrl'>
+): Promise<void> {
+  const found = await remote.repository();
+  if (!found) return;
+  if (!options.graphqlUrl && !mayBeGitHub(found.host)) {
+    throw new Error(
+      `Remote "${remote.name}" is on ${found.host}, not on github.com. For GitHub Enterprise Server, ` +
+        `set GITHUB_GRAPHQL_URL=https://${found.host}/api/graphql.`
+    );
+  }
+  const [expected, actual] = [`${options.owner}/${options.repo}`, `${found.owner}/${found.repo}`];
+  if (expected.toLowerCase() !== actual.toLowerCase()) {
+    throw new Error(
+      `Remote "${remote.name}" points to ${actual}, not to ${expected}. ` +
+        `Use --remote with the name of the remote for ${expected}.`
+    );
+  }
+}
+
+async function downloadHeads(remote: GitRemote, prs: PullRequestRef[], baseShas: string[]): Promise<PullRequestRef[]> {
+  try {
+    await remote.fetch([...baseShas, ...prs.map((pr) => pr.headSha)]);
+    return prs;
+  } catch (err) {
+    // The server drops the old commit after a force-push: retry with the heads it has now
+    const heads = await remote.pullRequestHeads(prs.map((pr) => pr.number)).catch(() => {
+      throw err;
+    });
+    const current = prs.map((pr) => ({ ...pr, headSha: heads.get(pr.number) ?? pr.headSha }));
+    if (current.every((pr, i) => pr.headSha === prs[i].headSha)) throw err;
+    await remote.fetch([...baseShas, ...current.map((pr) => pr.headSha)]);
+    return current;
   }
 }

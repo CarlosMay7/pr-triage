@@ -1,355 +1,220 @@
 import { spawn } from 'node:child_process';
 import * as os from 'node:os';
-import { GitSandbox } from './git-sandbox.js';
-import { MergeEvaluation } from '../types.js';
+import type { MergeEvaluation } from '../types.js';
 import { parseMergeTreeBlock } from './binary-parser.js';
+import { clampTimer } from './budget.js';
+import { mapWithConcurrency } from './concurrency.js';
+import { assertOid } from './git-runner.js';
+import type { GitSandbox } from './git-sandbox.js';
 
+const MAX_PROCESSES = 4;
+/** Merges per process. Older Git versions print nothing until the end, so a crash loses the whole batch. */
+const MAX_BATCH = 10;
+const MIN_STALL_MS = 1000;
+const RECORD_END = Buffer.from([0, 0]);
+
+/** Merges commit `theirs` into commit `ours`; Git finds the merge base. */
 export interface MergeTask {
   id: string;
-  base?: string;
-  branchA: string;
-  branchB: string;
+  ours: string;
+  theirs: string;
+  /** Names shown in conflict messages instead of the two OIDs. */
+  labels?: [ours: string, theirs: string];
 }
 
 export interface BatchMergeOptions {
-  cwd: string;
-  sandbox?: GitSandbox;
-  oidLabels?: Map<string, string>;
-  timeoutMs?: number;
+  sandbox: GitSandbox;
+  /**
+   * Commit whose .gitattributes apply. Without it Git reads them from the checked-out branch.
+   * Ignored by Git 2.40.
+   */
+  attributesFrom?: string;
   concurrency?: number;
-  deadlineMs?: number;
   now?: () => number;
 }
 
+interface Limits {
+  deadlineMs: number;
+  /** Longest time without a new result. */
+  stallMs: number;
+  signal: AbortSignal;
+}
+
+interface ProcessRun {
+  /** Results in the order of the tasks. There are fewer than tasks if the process stopped before the end. */
+  results: MergeEvaluation[];
+  /** Why it stopped. */
+  failure: MergeEvaluation;
+  /** True when finished results may have been lost, so the next task is not necessarily to blame. */
+  culpritUnknown: boolean;
+}
+
 export function getDefaultConcurrency(): number {
-  const detected =
-    typeof os.availableParallelism === 'function'
-      ? os.availableParallelism()
-      : os.cpus().length;
-  return Math.max(1, Math.min(detected || 1, 4));
+  return Math.max(1, Math.min(os.availableParallelism(), MAX_PROCESSES));
 }
 
-const SAFE_GIT_REF_REGEX = /^[^\s\0~^:?*[\]\\]+$/;
-
-export function assertValidGitRef(ref: string, fieldName: string): void {
-  if (!ref || !SAFE_GIT_REF_REGEX.test(ref) || ref.startsWith('-') || ref.includes('..')) {
-    throw new Error(`Invalid git reference in ${fieldName}: "${ref}"`);
-  }
-}
-
+/** Runs many merges through a few `git merge-tree --stdin` processes. */
 export class BatchMergeCoordinator {
-  private readonly cwd: string;
-  private readonly sandbox?: GitSandbox;
-  private readonly oidLabels?: Map<string, string>;
-  private readonly timeoutMs: number;
   private readonly concurrency: number;
-  private readonly deadlineMs?: number;
   private readonly now: () => number;
 
-  constructor(options: BatchMergeOptions) {
-    this.cwd = options.cwd;
-    this.sandbox = options.sandbox;
-    this.oidLabels = options.oidLabels;
-    this.timeoutMs = options.timeoutMs ?? 30000;
-    this.concurrency =
-      options.concurrency !== undefined
-        ? Math.max(1, Math.floor(Number.isFinite(options.concurrency) ? options.concurrency : 1))
-        : getDefaultConcurrency();
-    this.deadlineMs = options.deadlineMs;
+  constructor(private readonly options: BatchMergeOptions) {
+    this.concurrency = Math.max(1, options.concurrency ?? getDefaultConcurrency());
     this.now = options.now ?? Date.now;
   }
 
-  /**
-   * Evaluates a batch of merge tasks across a pool of up to `concurrency`
-   * git merge-tree worker processes, with per-worker crash recovery
-   * (re-spawning on exit 128 / fatal) and optional deadline enforcement.
-   */
+  /** Every task gets an evaluation, in task order. A merge that fails or hangs does not affect the others. */
   public async evaluateBatch(
     tasks: MergeTask[],
-    deadlineMs?: number
+    deadlineMs = Number.POSITIVE_INFINITY
   ): Promise<Map<string, MergeEvaluation>> {
-    const results = new Map<string, MergeEvaluation>();
-    if (tasks.length === 0) return results;
-
-    // Validate all inputs against injection before spawning any workers
-    for (const task of tasks) {
-      if (task.base !== undefined) assertValidGitRef(task.base, 'base');
-      assertValidGitRef(task.branchA, 'branchA');
-      assertValidGitRef(task.branchB, 'branchB');
+    for (const { ours, theirs } of tasks) {
+      assertOid(ours, 'commit OID');
+      assertOid(theirs, 'commit OID');
     }
+    const size = Math.min(MAX_BATCH, Math.ceil(tasks.length / this.concurrency));
+    const batches: MergeTask[][] = [];
+    for (let i = 0; i < tasks.length; i += size) batches.push(tasks.slice(i, i + size));
 
-    const effectiveDeadlineMs = deadlineMs ?? this.deadlineMs;
-
-    // Fast path: deadline already exceeded before spawning any processes
-    if (effectiveDeadlineMs !== undefined && this.now() >= effectiveDeadlineMs) {
-      for (const task of tasks) {
-        results.set(task.id, { status: 'timeout', timeoutMs: this.timeoutMs });
-      }
-      return results;
-    }
-
-    const workerCount = Math.min(this.concurrency, tasks.length);
-    const chunks: MergeTask[][] = Array.from({ length: workerCount }, () => []);
-    for (let i = 0; i < tasks.length; i++) {
-      chunks[i % workerCount].push(tasks[i]);
-    }
-
-    const abortController = new AbortController();
-    let chunkMaps: Map<string, MergeEvaluation>[];
+    const abort = new AbortController();
+    const limits: Limits = {
+      deadlineMs,
+      // A slow merge may use all the time only when no other one is waiting
+      stallMs: tasks.length > 1 ? Math.max(MIN_STALL_MS, (deadlineMs - this.now()) / 4) : Number.POSITIVE_INFINITY,
+      signal: abort.signal,
+    };
     try {
-      chunkMaps = await Promise.all(
-        chunks.map((chunk) =>
-          this.evaluateChunk(chunk, effectiveDeadlineMs, abortController.signal)
-        )
-      );
+      const results = await mapWithConcurrency(batches, this.concurrency, (batch) => this.runBatch(batch, limits));
+      return new Map(results.flat().map((evaluation, i) => [tasks[i].id, evaluation]));
     } catch (err) {
-      abortController.abort();
+      abort.abort();
       throw err;
     }
+  }
 
-    // Merge worker outputs back in original task order for determinism
-    const mergedById = new Map<string, MergeEvaluation>();
-    for (const chunkMap of chunkMaps) {
-      for (const [id, evaluation] of chunkMap.entries()) {
-        mergedById.set(id, evaluation);
+  private async runBatch(tasks: MergeTask[], limits: Limits): Promise<MergeEvaluation[]> {
+    const results: MergeEvaluation[] = [];
+    let oneByOne = false;
+    while (results.length < tasks.length) {
+      if (this.now() >= limits.deadlineMs) {
+        results.push({ status: 'timeout' });
+        continue;
+      }
+      const batch = tasks.slice(results.length, oneByOne ? results.length + 1 : undefined);
+      const run = await this.mergeTree(batch, limits);
+      results.push(...run.results);
+      if (run.results.length === batch.length) continue;
+      if (run.culpritUnknown && batch.length > 1) {
+        // Repeat one task at a time until the one that fails is found
+        oneByOne = true;
+      } else {
+        results.push(run.failure);
+        oneByOne = false;
       }
     }
-    for (const task of tasks) {
-      const evaluation = mergedById.get(task.id);
-      if (evaluation) {
-        results.set(task.id, evaluation);
-      }
-    }
-
     return results;
   }
 
-  private computeEffectiveTimeoutMs(deadlineMs?: number): number | null {
-    if (deadlineMs !== undefined) {
-      const remaining = deadlineMs - this.now();
-      if (remaining <= 0) {
-        return null;
-      }
-      return this.timeoutMs > 0 ? Math.min(this.timeoutMs, remaining) : remaining;
-    }
-    return this.timeoutMs;
-  }
-
-  private async evaluateChunk(
-    chunkTasks: MergeTask[],
-    deadlineMs: number | undefined,
-    signal: AbortSignal
-  ): Promise<Map<string, MergeEvaluation>> {
-    const chunkResults = new Map<string, MergeEvaluation>();
-    let currentIndex = 0;
-
-    while (currentIndex < chunkTasks.length) {
-      if (signal.aborted) break;
-
-      const effectiveTimeoutMs = this.computeEffectiveTimeoutMs(deadlineMs);
-      if (effectiveTimeoutMs === null) {
-        for (let i = currentIndex; i < chunkTasks.length; i++) {
-          chunkResults.set(chunkTasks[i].id, {
-            status: 'timeout',
-            timeoutMs: this.timeoutMs,
-          });
-        }
-        break;
-      }
-
-      const remainingTasks = chunkTasks.slice(currentIndex);
-      const { evaluatedCount, errorOnCurrent, stderr } = await this.runWorkerChunk(
-        remainingTasks,
-        effectiveTimeoutMs,
-        signal,
-        (taskIndexInChunk, evaluation) => {
-          const globalTask = remainingTasks[taskIndexInChunk];
-          chunkResults.set(globalTask.id, evaluation);
-        }
-      );
-
-      currentIndex += evaluatedCount;
-
-      if (errorOnCurrent && currentIndex < chunkTasks.length) {
-        // The task at currentIndex caused a crash
-        const failedTask = chunkTasks[currentIndex];
-        let reason: 'unrelated_histories' | 'missing_objects' | 'git_fatal' = 'git_fatal';
-        const lowerStderr = stderr.toLowerCase();
-        if (lowerStderr.includes('unrelated histories')) {
-          reason = 'unrelated_histories';
-        } else if (lowerStderr.includes('missing') || lowerStderr.includes('not found')) {
-          reason = 'missing_objects';
-        }
-
-        chunkResults.set(failedTask.id, {
-          status: 'error',
-          reason,
-          stderr: stderr.trim(),
-        });
-
-        // Skip the crashing task and continue with the next
-        currentIndex += 1;
-      }
-    }
-
-    return chunkResults;
-  }
-
-  private runWorkerChunk(
-    chunkTasks: MergeTask[],
-    timeoutMs: number,
-    signal: AbortSignal,
-    onEvaluation: (indexInChunk: number, evalResult: MergeEvaluation) => void
-  ): Promise<{ evaluatedCount: number; errorOnCurrent: boolean; stderr: string }> {
+  private mergeTree(tasks: MergeTask[], { deadlineMs, stallMs, signal }: Limits): Promise<ProcessRun> {
+    const { sandbox, attributesFrom } = this.options;
     return new Promise((resolve, reject) => {
-      const env = this.sandbox ? this.sandbox.getEnv() : process.env;
-      const defaultArgs = this.sandbox ? this.sandbox.getDefaultArgs() : [];
-      const args = [...defaultArgs, 'merge-tree', '--write-tree', '--stdin', '-z'];
-
-      const child = spawn('git', args, {
-        cwd: this.cwd,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+      const child = spawn('git', ['merge-tree', '--write-tree', '--stdin', '-z'], {
+        cwd: sandbox.repoDir,
+        env: { ...sandbox.getEnv(), ...(attributesFrom && { GIT_ATTR_SOURCE: attributesFrom }) },
+        signal,
+        killSignal: 'SIGKILL',
       });
-
-      let stdoutBuffer = Buffer.alloc(0);
-      let stderrText = '';
-      let evaluatedCount = 0;
-      let closed = false;
-      let parseError: Error | null = null;
+      const results: MergeEvaluation[] = [];
+      let pending: Buffer[] = [];
+      let stderr = '';
       let timer: NodeJS.Timeout | undefined;
+      let stopped = false;
 
-      const onAbort = () => {
-        if (closed) return;
-        closed = true;
-        cleanup();
-        child.stdout.removeAllListeners('data');
-        child.stderr.removeAllListeners('data');
+      const stop = (failure: MergeEvaluation, culpritUnknown: boolean): void => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(timer);
         child.kill('SIGKILL');
-        resolve({
-          evaluatedCount,
-          errorOnCurrent: false,
-          stderr: 'Aborted',
-        });
+        // A blob download started by git may still hold the pipes open
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve({ results, failure, culpritUnknown });
       };
-
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
-        signal.removeEventListener('abort', onAbort);
+      const restartTimer = (): void => {
+        clearTimeout(timer);
+        const limit = clampTimer(Math.min(stallMs, deadlineMs - this.now()));
+        timer = setTimeout(() => stop({ status: 'timeout' }, true), limit);
       };
-
-      if (signal.aborted) {
-        child.kill('SIGKILL');
-        resolve({ evaluatedCount: 0, errorOnCurrent: false, stderr: 'Aborted' });
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (!closed) {
-            closed = true;
-            cleanup();
-            child.stdout.removeAllListeners('data');
-            child.stderr.removeAllListeners('data');
-            child.kill('SIGKILL');
-            // Mark remaining in chunk as timeout
-            for (let i = evaluatedCount; i < chunkTasks.length; i++) {
-              onEvaluation(i, { status: 'timeout', timeoutMs });
-            }
-            resolve({
-              evaluatedCount: chunkTasks.length,
-              errorOnCurrent: false,
-              stderr: 'Operation timed out',
-            });
+      const readResults = (): void => {
+        const buffer = Buffer.concat(pending);
+        let offset = 0;
+        try {
+          while (offset < buffer.length && results.length < tasks.length) {
+            const block = parseMergeTreeBlock(buffer, offset);
+            if (!block) break;
+            results.push(relabel(block.evaluation, tasks[results.length]));
+            offset = block.end;
           }
-        }, timeoutMs);
-      }
-
-      // Handle EPIPE if git exits before stdin finishes writing
-      child.stdin.on('error', (err: NodeJS.ErrnoException) => {
-        if (closed) return;
-        if (err.code !== 'EPIPE' && err.code !== 'ERR_STREAM_DESTROYED') {
-          closed = true;
-          cleanup();
-          child.kill('SIGKILL');
-          reject(err);
+        } catch (err) {
+          stop({ status: 'error', reason: 'git_fatal', stderr: String(err) }, true);
+          return;
         }
-      });
-
-      // Write all chunk inputs
-      const payload = chunkTasks
-        .map((task) =>
-          task.base
-            ? `${task.base} -- ${task.branchA} ${task.branchB}\n`
-            : `${task.branchA} ${task.branchB}\n`
-        )
-        .join('');
-
-      child.stdin.end(payload);
+        pending = [buffer.subarray(offset)];
+        if (offset > 0) restartTimer();
+      };
 
       child.stdout.on('data', (chunk: Buffer) => {
-        if (parseError || closed) return;
-        stdoutBuffer = Buffer.concat([stdoutBuffer, chunk]);
-
-        // Try to parse as many blocks as possible
-        let offset = 0;
-        while (offset < stdoutBuffer.length && evaluatedCount < chunkTasks.length) {
-          try {
-            const parsed = parseMergeTreeBlock(stdoutBuffer, offset, this.oidLabels);
-            if (!parsed) break; // Incomplete block, wait for more data
-
-            onEvaluation(evaluatedCount, parsed.evaluation);
-            evaluatedCount++;
-            offset += parsed.bytesConsumed;
-          } catch (err) {
-            parseError = err instanceof Error ? err : new Error(String(err));
-            child.kill('SIGKILL');
-            break;
-          }
-        }
-
-        if (offset > 0) {
-          stdoutBuffer =
-            offset === stdoutBuffer.length
-              ? Buffer.alloc(0)
-              : Buffer.from(stdoutBuffer.subarray(offset));
-        }
+        if (stopped) return;
+        const last = pending.at(-1);
+        pending.push(chunk);
+        const splitEnd = last?.at(-1) === 0 && chunk[0] === 0;
+        // Almost every record ends in two NULs: without them there is nothing new to parse
+        if (splitEnd || chunk.includes(RECORD_END)) readResults();
       });
-
       child.stderr.on('data', (chunk: Buffer) => {
-        stderrText += chunk.toString('utf8');
+        stderr += chunk.toString('utf8');
       });
-
       child.on('error', (err) => {
-        if (closed) return;
-        closed = true;
-        cleanup();
+        clearTimeout(timer);
         reject(err);
       });
-
-      child.on('close', (code) => {
-        if (closed) return;
-        closed = true;
-        cleanup();
-
-        if (parseError) {
-          return reject(parseError);
-        }
-
-        const errorOnCurrent =
-          ((code ?? 0) !== 0 || evaluatedCount < chunkTasks.length) &&
-          evaluatedCount < chunkTasks.length;
-
-        resolve({
-          evaluatedCount,
-          errorOnCurrent,
-          stderr: stderrText || (evaluatedCount < chunkTasks.length ? 'Unexpected EOF from git merge-tree' : ''),
-        });
+      child.on('close', (code, killedBy) => {
+        if (stopped) return;
+        readResults(); // a record with submodule advice (Git 2.40-2.44) ends in a single NUL
+        // 128 is how git reports that it cannot do the next merge. In any other case, like when it is killed,
+        // there can be finished merges that it did not print.
+        const isNextToBlame = code === 128 && pending.every((chunk) => chunk.length === 0);
+        stop(
+          toFailure(stderr.trim() || `git merge-tree ended early (${killedBy ?? `exit ${code}`})`),
+          !isNextToBlame
+        );
       });
+
+      child.stdin.on('error', () => {
+        // git ended before reading everything: 'close' handles it
+      });
+      child.stdin.end(tasks.map(({ ours, theirs }) => `${ours} ${theirs}\n`).join(''));
+      restartTimer();
     });
   }
+}
+
+function relabel(evaluation: MergeEvaluation, { ours, theirs, labels }: MergeTask): MergeEvaluation {
+  if (evaluation.status !== 'conflict' || !labels) return evaluation;
+  return {
+    ...evaluation,
+    conflicts: evaluation.conflicts.map((conflict) => ({
+      ...conflict,
+      message: conflict.message.replaceAll(ours, labels[0]).replaceAll(theirs, labels[1]),
+    })),
+  };
+}
+
+function toFailure(stderr: string): MergeEvaluation {
+  let reason: 'unrelated_histories' | 'missing_objects' | 'git_fatal' = 'git_fatal';
+  if (/unrelated histories/i.test(stderr)) reason = 'unrelated_histories';
+  else if (/unable to read|not something we can merge|could not fetch|bad object|missing/i.test(stderr)) {
+    reason = 'missing_objects';
+  }
+  return { status: 'error', reason, stderr };
 }
