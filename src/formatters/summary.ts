@@ -14,6 +14,8 @@ export interface BaseSummary {
   clean: number;
   conflicts: number;
   noOp: number;
+  /** Merges into the base that gave no result. */
+  failed: number;
   stale: number;
   crossConflicts: PairProblem[];
   /** Conflicts only in files that match `ignoreHotFiles`. */
@@ -27,6 +29,7 @@ export function summarize({ diagnostics, pairMatrix }: BaseBranchReport): BaseSu
     clean: diagnostics.filter((d) => d.baseEvaluation.status === 'clean' && !d.isNoOp).length,
     conflicts: diagnostics.filter((d) => d.baseEvaluation.status === 'conflict').length,
     noOp: diagnostics.filter((d) => d.isNoOp).length,
+    failed: diagnostics.filter((d) => describeFailure(d.baseEvaluation)).length,
     stale: diagnostics.filter((d) => d.isStale).length,
     crossConflicts: [],
     ignoredConflicts: [],

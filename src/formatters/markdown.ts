@@ -33,6 +33,7 @@ export function formatTriageMarkdown(report: TriageReport): string {
       `| 💥 Base Conflicts | **${summary.conflicts}** |`,
       `| ⚔️ Cross-PR Conflicts | **${summary.crossConflicts.length}** |`,
       `| 💤 No-Op / Empty | **${summary.noOp}** |`,
+      ...(summary.failed > 0 ? [`| ⚠️ Not Evaluated | **${summary.failed}** |`] : []),
       `| ⏳ Stale Base | **${summary.stale}** |`,
       `| 🚂 Merge Trains | **${base.mergeTrains.length}** |`,
       ''

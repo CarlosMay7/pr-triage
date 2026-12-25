@@ -13,6 +13,7 @@
 | 💥 Base Conflicts | **1** |
 | ⚔️ Cross-PR Conflicts | **2** |
 | 💤 No-Op / Empty | **1** |
+| ⚠️ Not Evaluated | **1** |
 | ⏳ Stale Base | **3** |
 | 🚂 Merge Trains | **3** |
 
