@@ -62,7 +62,7 @@ export function formatTriageConsole(report: TriageReport): string {
 }
 
 const VERDICT: Record<QueueVerdict, string> = {
-  ready: 'READY TO ENQUEUE',
+  ready: 'READY',
   blocked: 'BLOCKED',
   unknown: 'UNKNOWN (something could not be evaluated)',
 };

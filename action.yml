@@ -11,7 +11,7 @@ inputs:
     description: '"analyze" (all the open pull requests) or "check-queue" (one pull request against the merge queue).'
     default: 'analyze'
   token:
-    description: 'GitHub token that can read the contents and the pull requests. post-comment also needs pull-requests: write.'
+    description: 'GitHub token that can read the contents and the pull requests. post-comment also needs pull-requests: write, or issues: write to comment on an issue.'
     default: ${{ github.token }}
   repository:
     description: 'Repository, as owner/repo. It has to be the one that is checked out.'
@@ -38,7 +38,7 @@ inputs:
     description: 'Pull request or issue for the comment. Required by post-comment (check-queue: pr-number is used by default).'
     default: ''
   stale-threshold:
-    description: 'analyze: commits behind the base branch to mark a pull request as stale.'
+    description: 'analyze: pull requests with more commits behind their base branch are marked as stale.'
     default: '10'
   max-files-per-pr:
     description: 'analyze: pull requests that change more files are not compared with the others.'
@@ -85,7 +85,7 @@ runs:
     - name: Set up Node.js
       uses: actions/setup-node@v7
       with:
-        node-version: '22'
+        node-version: '24'
         package-manager-cache: false
 
     - name: Build pr-triage

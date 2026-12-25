@@ -28,13 +28,12 @@ fragment PrFields on PullRequest {
 
 // Sorted by a date that never changes: a PR that is updated while the pages are read would move to another one
 const OPEN_PULL_REQUESTS_QUERY = `
-query OpenPullRequests($owner: String!, $repo: String!, $after: String, $baseRefName: String) {
+query OpenPullRequests($owner: String!, $repo: String!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequests(
       states: OPEN
       first: 100
       after: $after
-      baseRefName: $baseRefName
       orderBy: { field: CREATED_AT, direction: DESC }
     ) {
       pageInfo { hasNextPage endCursor }
@@ -68,27 +67,19 @@ export function toPullRequestRef(node: PullRequestNode): PullRequestRef {
   };
 }
 
-/** Open PRs, the last ones to be updated first, and optionally only those that target one of `baseRefs`. */
-export async function fetchOpenPullRequests(
-  github: GitHubRepository,
-  baseRefs: readonly string[] = []
-): Promise<PullRequestRef[]> {
+/** All the open PRs, the last ones to be updated first. */
+export async function fetchOpenPullRequests(github: GitHubRepository): Promise<PullRequestRef[]> {
   const { owner, repo } = github;
-  // GitHub can filter by one base branch only
-  const baseRefName = baseRefs.length === 1 ? baseRefs[0] : null;
   const nodes = await readAllPages<PullRequestNode>(async (after) => {
     const data = await queryGitHub<{ repository: { pullRequests: Connection<PullRequestNode> } | null }>(
       github,
       OPEN_PULL_REQUESTS_QUERY,
-      { owner, repo, after, baseRefName }
+      { owner, repo, after }
     );
     if (!data.repository) throw new Error(`Repository "${owner}/${repo}" not found, or the token cannot read it`);
     return data.repository.pullRequests;
   });
-  return nodes
-    .filter((node) => baseRefs.length === 0 || baseRefs.includes(node.baseRefName))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .map(toPullRequestRef);
+  return nodes.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(toPullRequestRef);
 }
 
 export type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED';

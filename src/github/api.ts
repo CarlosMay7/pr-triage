@@ -121,6 +121,7 @@ function rateLimitWait(response: Response): number | undefined {
 function describeNetworkError(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   if (err.name === 'TimeoutError') return `no answer in ${REQUEST_TIMEOUT_MS / 1000} s`;
-  const { code, message } = (err.cause ?? {}) as { code?: string; message?: string };
-  return [err.message, code ?? message].filter(Boolean).join(': ');
+  const { code, message, cause } = (err.cause ?? {}) as { code?: string; message?: string; cause?: Error };
+  // What a proxy answered is in the cause of the cause
+  return [err.message, code ?? message, cause?.message].filter(Boolean).join(': ');
 }

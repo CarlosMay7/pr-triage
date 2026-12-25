@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { checkAgainstMergeQueue, type CheckMergeQueueOptions, type MergeQueueCheckReport } from '../../src/merge-queue.js';
 import { runTriage, type RunTriageOptions } from '../../src/triage.js';
-import type { BaseBranchReport, PairStatus, PRDiagnostics, TriageReport } from '../../src/types.js';
+import type { BaseBranchReport, PRDiagnostics, TriageReport } from '../../src/types.js';
 import { fakeGitHub, type FakePullRequest, type FakeQueue } from './fake-github.js';
 
 /** What a commit does to the files: new content, or null to delete. Renames also work with directories. */
@@ -123,10 +123,9 @@ export function diagnosticsOf(report: BaseBranchReport, prNumber: number): PRDia
   return report.diagnostics.find((d) => d.prNumber === prNumber)!;
 }
 
-/** 'clean', 'conflict', 'error' or 'skipped', by pair: { '1-2': 'conflict' }. The pairs that were not compared are missing. */
+/** The result of every pair that was merged: { '1-2': 'conflict' }. */
 export function pairResults(report: BaseBranchReport): Record<string, string> {
-  const describe = (status: PairStatus) => (status.state === 'evaluated' ? status.evaluation.status : status.state);
-  return Object.fromEntries(report.pairMatrix.map((pair) => [`${pair.prA}-${pair.prB}`, describe(pair.status)]));
+  return Object.fromEntries(report.pairMatrix.map((pair) => [`${pair.prA}-${pair.prB}`, pair.evaluation.status]));
 }
 
 export function trainsOf(report: BaseBranchReport): number[][] {

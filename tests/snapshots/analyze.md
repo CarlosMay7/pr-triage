@@ -5,7 +5,7 @@
 > ⚠️ **Partial report:** some results are missing.
 > - #9: not compared with the others, because of the maximum number of files per pull request
 > - #11: the base branch does not exist
-> - Branch "gone" does not exist on the remote: its pull requests were not analysed.
+> - Branch "gone" does not exist on the remote: its pull requests were not analyzed.
 
 ## Base Branch: `main`
 
@@ -18,7 +18,7 @@
 | 💤 No-Op / Empty | **1** |
 | ⚠️ Not Evaluated | **1** |
 | ⏳ Stale Base | **4** |
-| 🚂 Merge Trains | **2** |
+| 🚂 Merge Trains | **1** |
 
 ### ⚔️ Conflicts Between Open PRs
 
@@ -37,8 +37,7 @@ Each of these PRs merges cleanly into `main`, but once one lands the other one c
 
 The PRs of each train merge one after another, in this order, without conflicts.
 
-1. #1 → #3 → #10 → #12 → #13 (3 files)
-2. #9 (4 files)
+1. #1 → #3 → #9 → #10 → #12 → #13 (7 files)
 
 ### Open PR Diagnostics
 

@@ -100,7 +100,7 @@ export function formatTriageMarkdown(report: TriageReport): string {
 }
 
 const VERDICT: Record<QueueVerdict, string> = {
-  ready: '✅ Ready to enqueue',
+  ready: '✅ Ready',
   blocked: '💥 Blocked',
   unknown: '⚠️ Unknown: something could not be evaluated',
 };

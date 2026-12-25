@@ -79,22 +79,15 @@ export type SkipReason =
   | 'mega_pr'
   | 'base_not_found';
 
-export type PairStatus =
-  | {
-      state: 'evaluated';
-      evaluation: MergeEvaluation;
-      /** The conflict disappears if `prB` lands first. */
-      onlyInThisOrder?: true;
-      /** Every conflicting file matches `ignoreHotFiles`. */
-      onlyIgnoredFiles?: true;
-    }
-  | { state: 'skipped'; reason: 'time_budget_exceeded' | 'mega_pr' };
-
 /** `prB` merged after `prA` has landed on the base. */
 export interface PairRecord {
   prA: number;
   prB: number;
-  status: PairStatus;
+  evaluation: MergeEvaluation;
+  /** The conflict disappears if `prB` lands first. */
+  onlyInThisOrder?: true;
+  /** Every conflicting file matches `ignoreHotFiles`. */
+  onlyIgnoredFiles?: true;
 }
 
 export interface MergeTrainCandidate {
@@ -114,7 +107,10 @@ export interface BaseBranchReport {
   baseSha: string;
   baseTreeOid: string;
   diagnostics: PRDiagnostics[];
-  /** Pairs that could interact. Pairs that cannot are only counted in `prunedPairCount`. */
+  /**
+   * The pairs that were merged. The ones that have nothing in common are only counted in `prunedPairCount`, and the
+   * ones that there was no time for are missing: see `skippedPRs`.
+   */
   pairMatrix: PairRecord[];
   prunedPairCount: number;
   mergeTrains: MergeTrainCandidate[];

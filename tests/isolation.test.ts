@@ -36,6 +36,8 @@ describe('the clone of the user', () => {
     git(project.clone, 'config', 'gc.auto', '1');
     git(project.clone, 'config', 'gc.autoDetach', 'false');
     git(project.origin, 'tag', 'v1', 'main');
+    // Git 2.52 runs it in every fetch
+    fs.writeFileSync(path.join(project.clone, '.git', 'hooks', 'reference-transaction'), '#!/bin/sh\ntouch .git/hook\n', { mode: 0o755 });
     const before = snapshot(project.clone);
 
     const report = await project.analyzeMain();
@@ -59,19 +61,23 @@ describe('the clone of the user', () => {
       for (const n of [1, 2]) project.openPr(2 * i + n, { files: { [file]: text({ 2: `${n}` }) } });
     }
     project.openPr(7, { rename: { old: 'new' } });
-    project.openPr(8, { files: { 'old/a.ts': text({ 5: 'eight' }), 'old/b.ts': 'eight\n' } });
+    project.openPr(8, { files: { 'old/a.ts': text({ 5: 'eight' }) } });
+    project.openPr(9, { files: { 'old/b.ts': 'nine\n' } });
     const expected = results(await project.analyze());
-    expect(expected.pairs).toEqual({ '1-2': 'conflict', '3-4': 'conflict', '5-6': 'conflict', '7-8': 'conflict' });
+    expect(expected.pairs).toEqual({ '1-2': 'conflict', '3-4': 'conflict', '5-6': 'conflict', '7-8': 'clean', '7-9': 'conflict' });
 
     const config = (key: string, value: string) => git(project.clone, 'config', key, value);
     config('merge.ours.driver', 'true'); // the recipe of the Git book
     config('merge.default', 'union');
+    config('attr.tree', 'HEAD');
     config('merge.renames', 'false');
     config('merge.directoryRenames', 'true');
     config('user.useConfigOnly', 'true');
     config('core.attributesFile', path.join(project.dir, 'attributes'));
     fs.writeFileSync(path.join(project.dir, 'attributes'), '* merge=union\n');
-    fs.writeFileSync(path.join(project.clone, '.gitattributes'), '* merge=union\n');
+    for (const file of ['.gitattributes', '.git/info/attributes']) {
+      fs.writeFileSync(path.join(project.clone, file), '* merge=union\n');
+    }
 
     expect(results(await project.analyze())).toEqual(expected);
   });
@@ -109,6 +115,18 @@ describe('the clone of the user', () => {
     expect(exitCode).toBe(0);
   });
 
+  it.runIf(process.platform === 'win32')('cannot replace git with a git.exe of its own', async () => {
+    using project = new Project({ 'app.ts': text() });
+    project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
+    const anotherProgram = path.join(process.env.SystemRoot!, 'System32', 'whoami.exe');
+    fs.copyFileSync(anotherProgram, path.join(project.clone, 'git.exe'));
+
+    vi.stubEnv('NoDefaultCurrentDirectoryInExePath', undefined);
+    await expect(project.analyze()).rejects.toThrow('Not a git repository'); // Windows runs the one of the clone
+    vi.unstubAllEnvs();
+    expect((await project.analyzeMain()).diagnostics).toHaveLength(1);
+  });
+
   it('can have its submodules, which change how Git merges them', async () => {
     using project = new Project({ 'app.ts': text() });
     vi.stubEnv('GIT_CONFIG_COUNT', '1');
@@ -117,15 +135,20 @@ describe('the clone of the user', () => {
     try {
       using library = new Project({ 'lib.ts': 'v0\n' });
       const versions = [1, 2, 3].map((n) => library.commit('main', { files: { 'lib.ts': `v${n}\n` } }));
-      const gitmodules = `[submodule "lib"]\n\tpath = lib\n\turl = ${pathToFileURL(library.origin).href}\n`;
+      const gitmodules = `[submodule "lib"]\n\tpath = lib\n\tignore = all\n\turl = ${pathToFileURL(library.origin).href}\n`;
       project.commit('main', { files: { '.gitmodules': gitmodules }, submodules: { lib: versions[0] } });
       project.openPr(1, { submodules: { lib: versions[1] } });
       project.openPr(2, { submodules: { lib: versions[2] } });
       const recursive = path.join(project.dir, 'recursive');
       git(project.dir, 'clone', '-q', '--recurse-submodules', project.origin, recursive);
 
+      // One that the clone does not have, and that git would download into it
+      project.openPr(3, { submodules: { lib: library.commit('main', { files: { 'lib.ts': 'v4\n' } }) } });
+      const before = snapshot(recursive);
+
       // With its commits at hand, Git would see that one version contains the other one. GitHub does not have them
-      expect(results(await project.analyze({ repoDir: recursive })).pairs).toEqual({ '1-2': 'conflict' });
+      expect(results(await project.analyze({ repoDir: recursive })).pairs).toEqual({ '1-2': 'conflict', '1-3': 'conflict', '2-3': 'conflict' });
+      expect(snapshot(recursive)).toEqual(before);
     } finally {
       vi.unstubAllEnvs();
     }

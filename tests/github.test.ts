@@ -45,6 +45,12 @@ describe('requests to GitHub', () => {
     expect(await send([new Response('Bad credentials', { status: 401 })])).toMatchObject({ attempts: 1 });
   });
 
+  it('say why a proxy rejects them', async () => {
+    const cause = Object.assign(new Error('Request was cancelled.', { cause: new Error('Proxy response (407)') }), { code: 0 });
+    const { result } = await send([new TypeError('fetch failed', { cause })], { method: 'POST', safeToRepeat: false });
+    expect(result).toContain('fetch failed: Proxy response (407)');
+  });
+
   it('have a time limit', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response('ok'));
     await requestGitHub({ token: 't', fetch }, 'https://api.github.com/x', { method: 'GET' });
@@ -97,12 +103,10 @@ describe('pull requests', () => {
     queues: { main: { prs: [3, 1], mergeMethod: 'SQUASH' as const } },
   };
   const github = { ...repository, token: 't', fetch: fakeGitHub(repository) };
-  const numbers = async (baseRefs?: string[]) => (await fetchOpenPullRequests(github, baseRefs)).map((p) => p.prNumber);
 
-  it('are read from all the pages, filtered by base branch, and the last ones to be updated go first', async () => {
-    expect(await numbers()).toEqual([3, 1, 2, 4, 5]);
-    expect(await numbers(['next'])).toEqual([4]);
-    expect(await numbers(['next', 'main'])).toEqual([3, 1, 2, 4]);
+  it('are read from all the pages, and the last ones to be updated go first', async () => {
+    const pullRequests = await fetchOpenPullRequests(github);
+    expect(pullRequests.map((pr) => pr.prNumber)).toEqual([3, 1, 2, 4, 5]);
   });
 
   it('can come from forks and deleted accounts', async () => {

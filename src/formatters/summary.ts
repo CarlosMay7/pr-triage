@@ -35,9 +35,7 @@ export function summarize({ diagnostics, pairMatrix }: BaseBranchReport, versus 
     ignoredConflicts: [],
     failedPairs: [],
   };
-  for (const { prA, prB, status } of pairMatrix) {
-    if (status.state !== 'evaluated') continue;
-    const { evaluation, onlyIgnoredFiles, onlyInThisOrder } = status;
+  for (const { prA, prB, evaluation, onlyIgnoredFiles, onlyInThisOrder } of pairMatrix) {
     if (evaluation.status === 'conflict') {
       const prs = `#${prA} ${versus} #${prB}${onlyInThisOrder ? ` (only if #${prA} lands first)` : ''}`;
       const categories = [...new Set(evaluation.conflicts.map((c) => c.category))];

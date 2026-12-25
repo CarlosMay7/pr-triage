@@ -83,9 +83,10 @@ describe('check-queue', () => {
   });
 
   it.each([
-    ['MERGE', 'ready'],
-    ['SQUASH', 'blocked'],
-  ] as const)('uses the merge method of the queue: a PR stacked on a queued one, %s', async (mergeMethod, verdict) => {
+    ['MERGE', 'ready', []],
+    ['SQUASH', 'blocked', []],
+    ['REBASE', 'ready', [expect.stringContaining('Rebase is checked as a merge')]],
+  ] as const)('uses the merge method of the queue: a PR stacked on a queued one, %s', async (mergeMethod, verdict, warnings) => {
     using project = new Project({ 'app.ts': text() });
     const parent = project.openPr(1, { files: { 'app.ts': text({ 5: 'one' }) } });
     project.openPr(2, { parents: [parent], files: { 'app.ts': text({ 5: 'one and two' }) } });
@@ -93,7 +94,7 @@ describe('check-queue', () => {
     project.queues.main = { prs: [1, 3], mergeMethod };
 
     const report = await project.checkQueue(2);
-    expect(report).toMatchObject({ verdict, mergeMethod: mergeMethod.toLowerCase() });
+    expect(report).toMatchObject({ verdict, mergeMethod: mergeMethod.toLowerCase(), warnings });
 
     const forced = await project.checkQueue(2, { mergeMethod: 'squash' });
     expect(forced).toMatchObject({ verdict: 'blocked', mergeMethod: 'squash' });

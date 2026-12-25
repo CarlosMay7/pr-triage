@@ -118,7 +118,7 @@ export class GitRunner {
     assertOid(treeOid, 'tree OID');
     for (const parent of parents) assertOid(parent, 'parent OID');
 
-    const args = ['commit-tree', '--no-gpg-sign', treeOid, ...parents.flatMap((p) => ['-p', p]), '-m', message];
+    const args = ['commit-tree', treeOid, ...parents.flatMap((p) => ['-p', p]), '-m', message];
     return (await this.read(args, { env: SYNTHETIC_COMMIT_ENV, timeout })).trim();
   }
 }

@@ -79,9 +79,9 @@ function resolvers({ owner, repo, pullRequests, queues }: FakeRepository) {
     repository: (args: { owner: string; name: string }) => {
       if (args.owner !== owner || args.name !== repo) return notFound(`Repository with the name '${args.owner}/${args.name}'`);
       return {
-        pullRequests: (query: { states?: string[]; baseRefName?: string; first: number; after?: string }) => {
+        pullRequests: (query: { states?: string[]; first: number; after?: string }) => {
           const open = pullRequests.filter((pr) => !query.states || query.states.includes(pr.state ?? 'OPEN'));
-          return connection(open.filter((pr) => !query.baseRefName || pr.baseRefName === query.baseRefName).map(toNode), query);
+          return connection(open.map(toNode), query);
         },
         pullRequest: ({ number }: { number: number }) => {
           const pr = pullRequests.find((candidate) => candidate.number === number);

@@ -33,7 +33,6 @@ interface Limits {
   deadlineMs: number;
   /** Longest time without a new result. */
   stallMs: number;
-  signal: AbortSignal;
 }
 
 interface ProcessRun {
@@ -72,20 +71,13 @@ export class BatchMergeCoordinator {
     const batches: MergeTask[][] = [];
     for (let i = 0; i < tasks.length; i += size) batches.push(tasks.slice(i, i + size));
 
-    const abort = new AbortController();
     const limits: Limits = {
       deadlineMs,
       // A slow merge may use all the time only when no other one is waiting
       stallMs: tasks.length > 1 ? Math.max(MIN_STALL_MS, (deadlineMs - this.now()) / 4) : Number.POSITIVE_INFINITY,
-      signal: abort.signal,
     };
-    try {
-      const results = await mapWithConcurrency(batches, this.concurrency, (batch) => this.runBatch(batch, limits));
-      return new Map(results.flat().map((evaluation, i) => [tasks[i].id, evaluation]));
-    } catch (err) {
-      abort.abort();
-      throw err;
-    }
+    const results = await mapWithConcurrency(batches, this.concurrency, (batch) => this.runBatch(batch, limits));
+    return new Map(results.flat().map((evaluation, i) => [tasks[i].id, evaluation]));
   }
 
   private async runBatch(tasks: MergeTask[], limits: Limits): Promise<MergeEvaluation[]> {
@@ -118,13 +110,13 @@ export class BatchMergeCoordinator {
     return results;
   }
 
-  private mergeTree(tasks: MergeTask[], { deadlineMs, stallMs, signal }: Limits): Promise<ProcessRun> {
+  private mergeTree(tasks: MergeTask[], { deadlineMs, stallMs }: Limits): Promise<ProcessRun> {
     const { sandbox } = this.options;
     return new Promise((resolve, reject) => {
       const child = spawn('git', ['merge-tree', '--write-tree', '--stdin', '-z'], {
         cwd: sandbox.emptyWorkTree,
         env: sandbox.getMergeEnv(),
-        signal: AbortSignal.any([signal, sandbox.signal]),
+        signal: sandbox.signal,
         killSignal: 'SIGKILL',
       });
       const results: MergeEvaluation[] = [];

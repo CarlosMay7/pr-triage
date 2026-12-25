@@ -36,7 +36,7 @@ async function createReports(): Promise<{ triage: TriageReport; queue: MergeQueu
 }
 
 /** What someone could write in a title, a branch, a file name... */
-const HOSTILE = '|@admin <img src=x> [a](//x) https://x.io www.x.io `b` \n# c \x1b[2Jd\x1b]0;e\x07 \u202ef \\|';
+const HOSTILE = '|@admin <img src=x> [a](//x) https://x.io _www.x.io `b` \n# c \x1b[2Jd\x1b]0;e\x07 \u202ef \\|';
 
 /** Adds it to every text that a contributor can choose, or that git can repeat. */
 function poison<T>(report: T): T {
@@ -86,7 +86,7 @@ describe('the reports', () => {
     }
     for (const [, poisoned] of markdown) {
       const outsideCode = poisoned.replace(/`[^`\n]*`/g, '');
-      expect(outsideCode).not.toMatch(/@admin|<img|(?<!\\)\[a|:\/\/x|www\.x|`/);
+      expect(outsideCode).not.toMatch(/@admin|<img|(?<!\\)\[a|:\/\/|www\.|`/);
     }
   });
 });

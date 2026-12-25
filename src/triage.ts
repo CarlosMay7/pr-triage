@@ -13,12 +13,14 @@ export interface RunTriageOptions extends SessionOptions, AnalysisOptions {
 /** Analyses every open PR against its base branch and against the other PRs. */
 export async function runTriage(options: RunTriageOptions): Promise<TriageReport> {
   const startTime = Date.now();
-  const { mergeMethod = 'merge' } = options;
+  const { mergeMethod = 'merge', baseRefs = [] } = options;
 
   return withTriageSession(options, async ({ runner, sandbox, gitVersion, repository, load }) => {
     const warnings = mergeMethod === 'rebase' ? [REBASE_WARNING] : [];
-    const found = await fetchOpenPullRequests({ ...options, ...repository }, options.baseRefs);
-    for (const branch of options.baseRefs ?? []) {
+    // All of them, because the parent of a stacked PR has another base branch
+    const openPrs = await fetchOpenPullRequests({ ...options, ...repository });
+    const found = openPrs.filter((pr) => baseRefs.length === 0 || baseRefs.includes(pr.baseRefName));
+    for (const branch of baseRefs) {
       if (!found.some((pr) => pr.baseRefName === branch)) warnings.push(`No open pull requests target "${branch}".`);
     }
 
@@ -31,11 +33,11 @@ export async function runTriage(options: RunTriageOptions): Promise<TriageReport
     for (const [refName, basePrs] of groupByBase(prs)) {
       const base = bases.get(refName);
       if (!base) {
-        warnings.push(`Branch "${refName}" does not exist on the remote: its pull requests were not analysed.`);
+        warnings.push(`Branch "${refName}" does not exist on the remote: its pull requests were not analyzed.`);
         skippedPRs.push(...basePrs.map((pr) => ({ prNumber: pr.prNumber, reason: 'base_not_found' as const })));
         continue;
       }
-      const report = await analyzeBase({ runner, sandbox, budget }, base, basePrs, prs, options);
+      const report = await analyzeBase({ runner, sandbox, budget }, base, basePrs, openPrs, options);
       reportsByBase[refName] = report;
       skippedPRs.push(...report.skippedPRs);
     }

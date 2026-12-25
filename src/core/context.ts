@@ -1,6 +1,7 @@
-import type { MergeMethod, SkippedPr, SkipReason } from '../types.js';
+import type { MergeEvaluation, MergeMethod, SkippedPr, SkipReason } from '../types.js';
 import type { BatchMergeCoordinator } from './batch-merge.js';
 import type { Budget } from './budget.js';
+import { isInconclusive } from './evaluation.js';
 import type { GitRunner } from './git-runner.js';
 
 export interface BaseBranch {
@@ -33,5 +34,11 @@ export class SkippedPrs {
       this.seen.add(key);
       this.list.push({ prNumber, reason });
     }
+  }
+
+  /** Adds the PRs of a merge if it gave no result. */
+  public addFailure(evaluation: MergeEvaluation, ...prNumbers: number[]): void {
+    if (evaluation.status === 'timeout') this.add('time_budget_exceeded', ...prNumbers);
+    else if (isInconclusive(evaluation)) this.add('evaluation_error', ...prNumbers);
   }
 }

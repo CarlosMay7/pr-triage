@@ -3,6 +3,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+// Windows looks for a program in the current directory first, and a pull request can have a git.exe
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 /** Settings pinned so that the user's own configuration cannot change a verdict, or make Git write to the clone. */
 const PINNED_CONFIG: Readonly<Record<string, string>> = {
   'merge.default': 'text',
@@ -16,6 +19,7 @@ const PINNED_CONFIG: Readonly<Record<string, string>> = {
   // What a fetch would do in the clone besides downloading
   'maintenance.auto': 'false',
   'fetch.bundleURI': '',
+  'core.hooksPath': '/dev/null',
 };
 
 /**
@@ -46,6 +50,10 @@ export class GitSandbox {
     fs.mkdirSync(this.emptyWorkTree);
     // Without this file, Git reads the one of the clone's index or HEAD and opens the submodules that it has
     fs.writeFileSync(path.join(this.emptyWorkTree, '.gitmodules'), '');
+    // The merges use tempDir as the common directory, because Git always applies the info/attributes of that one.
+    // It needs refs/, and the settings of the clone to download files during the merges if the clone is partial
+    fs.mkdirSync(path.join(this.tempDir, 'refs'));
+    fs.copyFileSync(paths.configFile, path.join(this.tempDir, 'config'));
 
     this.env = {
       ...process.env,
@@ -80,7 +88,12 @@ export class GitSandbox {
 
   /** The environment for a git that runs in `emptyWorkTree`. */
   public getMergeEnv(): NodeJS.ProcessEnv {
-    return { ...this.getEnv(), GIT_DIR: this.gitDir, GIT_WORK_TREE: this.emptyWorkTree };
+    return {
+      ...this.getEnv(),
+      GIT_DIR: this.gitDir,
+      GIT_COMMON_DIR: this.tempDir,
+      GIT_WORK_TREE: this.emptyWorkTree,
+    };
   }
 
   public dispose(): void {
@@ -95,12 +108,12 @@ export class GitSandbox {
 }
 
 /** Works from the root of the repository, a subdirectory, a linked worktree or a submodule. */
-function findGitPaths(repoDir: string): { gitDir: string; objectsDir: string } {
-  const args = ['rev-parse', '--path-format=absolute', '--git-dir', '--git-path', 'objects'];
+function findGitPaths(repoDir: string): { gitDir: string; objectsDir: string; configFile: string } {
+  const args = ['rev-parse', '--path-format=absolute', '--git-dir', '--git-path', 'objects', '--git-path', 'config'];
   const res = spawnSync('git', args, { cwd: repoDir, encoding: 'utf8' });
   if (res.status === 0) {
-    const [gitDir, objectsDir] = res.stdout.split('\n');
-    return { gitDir, objectsDir };
+    const [gitDir, objectsDir, configFile] = res.stdout.split('\n');
+    return { gitDir, objectsDir, configFile };
   }
   if (res.error && fs.existsSync(repoDir)) throw new Error(`Could not run git: ${res.error.message}`);
   throw new Error(`Not a git repository: ${repoDir}${res.stderr ? ` (${res.stderr.trim()})` : ''}`);

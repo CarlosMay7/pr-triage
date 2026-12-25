@@ -27,13 +27,12 @@ export async function groupIntoTrains(
   // In the order of each pair: a conflict that only happens when the higher number lands first does not matter here
   const incompatible = new Set(
     pairs
-      .filter(({ status }) => status.state === 'skipped' || status.evaluation.status !== 'clean')
+      .filter(({ evaluation }) => evaluation.status !== 'clean')
       .map(({ prA, prB }) => `${prA}-${prB}`)
   );
 
   const trains: Train[] = [];
   const place = async ({ diag, treeOid, profile }: LandablePr, timeout: number): Promise<true> => {
-    const files = profile?.changedFiles ?? new Set<string>();
     const land = (onto: string, tree: string) =>
       landPullRequest(runner, mergeMethod, { onto, head: diag.headSha, treeOid: tree, prNumber: diag.prNumber }, timeout);
 
@@ -43,22 +42,21 @@ export async function groupIntoTrains(
       // A share of the time, so that one slow merge cannot use it all
       const result = (await coordinator.evaluateBatch(step, budget.phaseDeadline(0.25))).get('step')!;
       if (budget.exceeded()) throw new GitTimeoutError('No time left to build the trains');
+      skipped.addFailure(result, diag.prNumber);
       if (result.status !== 'clean') continue;
       train.tip = await land(train.tip, result.treeOid);
       train.treeOid = result.treeOid;
       train.prNumbers.push(diag.prNumber);
-      train.files = train.files.union(files);
+      train.files = train.files.union(profile.changedFiles);
       return true;
     }
     const tip = await land(base.sha, treeOid);
-    trains.push({ prNumbers: [diag.prNumber], tip, treeOid, files });
+    trains.push({ prNumbers: [diag.prNumber], tip, treeOid, files: profile.changedFiles });
     return true;
   };
 
-  for (const [i, pr] of prs.entries()) {
-    if (await budget.run((timeout) => place(pr, timeout))) continue;
-    skipped.add('time_budget_exceeded', ...prs.slice(i).map(({ diag }) => diag.prNumber));
-    break;
+  for (const pr of prs) {
+    if (!(await budget.run((timeout) => place(pr, timeout)))) skipped.add('time_budget_exceeded', pr.diag.prNumber);
   }
   return trains.map((train) => ({
     orderedPrNumbers: train.prNumbers,

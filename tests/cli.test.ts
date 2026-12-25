@@ -108,7 +108,7 @@ describe('the commands', () => {
     project.queues.main = { prs: [3] };
     expect(await run('check-queue', '--pr', '2')).toBe(2);
     expect(output.match(/Verdict: .*/g)).toEqual([
-      'Verdict:   READY TO ENQUEUE',
+      'Verdict:   READY',
       'Verdict:   BLOCKED',
       'Verdict:   UNKNOWN (something could not be evaluated)',
     ]);

@@ -43,10 +43,7 @@ export class GitRemote {
   public async fetch(shas: Iterable<string>): Promise<void> {
     const unique = [...new Set(shas)];
     if (unique.length === 0) return;
-    const args = ['fetch', '--no-tags', '--no-write-fetch-head'];
-    // Without --refmap= git would also update the refs/remotes/* that the user has configured, and they
-    // would point to commits that only exist in the sandbox
-    args.push('--refmap=', '--no-recurse-submodules', '--stdin', '--', this.name);
+    const args = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--stdin', '--', this.name];
     const res = await this.runner.exec(args, { stdin: `${unique.join('\n')}\n`, timeout: NETWORK_TIMEOUT_MS });
     this.check(res, 'download the pull requests');
   }

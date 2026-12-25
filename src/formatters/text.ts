@@ -27,7 +27,7 @@ export function markdown(text: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/@|:\/\/|\bwww\./gi, '$&\u200b');
+    .replace(/@|:(?=\/\/)|www(?=\.)/gi, '$&\u200b');
 }
 
 /** A Markdown code span, safe inside tables. HTML and mentions do nothing in it. */

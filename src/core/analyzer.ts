@@ -50,7 +50,7 @@ export async function analyzeBase(
   const context: AnalysisContext = { base, mergeMethod, runner, coordinator, concurrency, budget, skipped };
 
   const { diagnostics, commits } = await diagnose(context, prs, staleThreshold);
-  await linkRelatedPrs(context, diagnostics, commits, openPrs);
+  linkRelatedPrs(diagnostics, commits, openPrs);
 
   const landable = await readProfiles(context, diagnostics, commits);
   const isHotFile = compileHotFiles(ignoreHotFiles);
@@ -129,16 +129,19 @@ async function readProfiles(
     )
     .sort((a, b) => a.diag.prNumber - b.diag.prNumber);
 
-  return mapWithConcurrency(landable, concurrency, async ({ diag, treeOid }) => {
+  const prs = await mapWithConcurrency(landable, concurrency, async ({ diag, treeOid }) => {
     const own = commits.get(diag.prNumber);
+    if (!own) return [];
     const branches: [string, string] | undefined =
       diag.commitsBehindBase === 0 ? undefined : [base.sha, diag.headSha];
-    const profile =
-      own &&
-      (await budget.run((timeout) =>
-        buildPathProfile(runner, { landed: [base.treeOid, treeOid], commits: own, branches }, timeout)
-      ));
-    if (!profile) skipped.add('time_budget_exceeded', diag.prNumber);
-    return { diag, treeOid, profile };
+    const change = { landed: [base.treeOid, treeOid] as [string, string], commits: own, branches };
+    const profile = await budget.run((timeout) => buildPathProfile(runner, change, timeout));
+    return profile ? [{ diag, treeOid, profile }] : [];
   });
+  const read = prs.flat();
+  // The others will not be compared with the ones that are missing
+  if (read.length < landable.length) {
+    skipped.add('time_budget_exceeded', ...landable.map(({ diag }) => diag.prNumber));
+  }
+  return read;
 }

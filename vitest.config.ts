@@ -1,5 +1,8 @@
 import { defineConfig } from 'vitest/config';
 
+// Git exports these to its hooks: the tests would write to the repository of the developer
+for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete process.env[name];
+
 export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],

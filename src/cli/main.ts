@@ -59,7 +59,7 @@ Options:
   -v, --version              Show the version
 
 Only for analyze:
-  --stale-threshold <n>      Commits behind the base to mark a pull request as stale (default: ${DEFAULT_STALE_THRESHOLD})
+  --stale-threshold <n>      Pull requests with more commits behind the base are stale (default: ${DEFAULT_STALE_THRESHOLD})
   --max-files <n>            Do not compare pull requests that change more files (default: ${DEFAULT_MAX_FILES_PER_PR})
   --ignore-hot-files <glob>  List apart the conflicts that are only in these files. Can be repeated
 
@@ -67,13 +67,13 @@ Only for check-queue:
   --pr <number>              Pull request to check (required)
 
 Exit codes:
-  0  Finished. check-queue: the pull request can enter the queue
+  0  Finished. check-queue: the pull request would still merge
   1  check-queue: the pull request is blocked
   2  Error. check-queue: something could not be evaluated, so there is no verdict
 
 Environment:
   GITHUB_GRAPHQL_URL         For GitHub Enterprise Server: https://<host>/api/graphql
-  NODE_USE_ENV_PROXY=1       To reach GitHub through the proxy of HTTPS_PROXY`;
+  NODE_USE_ENV_PROXY=1       To reach GitHub through the proxy of HTTPS_PROXY (Node.js 22.21 or later)`;
 
 /** Options that make no sense for the other command. */
 const ONLY_FOR = {

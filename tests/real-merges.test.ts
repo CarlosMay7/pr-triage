@@ -125,16 +125,15 @@ function compareWithReality(project: Project, report: BaseBranchReport, method: 
         continue;
       }
       const bThenA = real.merge(landedB.commit, a);
-      const { status, prA } = pair;
-      if (status.state !== 'evaluated') throw new Error(`${names} were not evaluated`);
+      const { evaluation, prA, onlyInThisOrder } = pair;
       if (aThenB && bThenA) {
-        expect(status.evaluation, names).toMatchObject({ status: 'clean', treeOid: aThenB.tree });
+        expect(evaluation, names).toMatchObject({ status: 'clean', treeOid: aThenB.tree });
         count.clean += 1;
       } else if (aThenB || bThenA) {
-        expect([status.evaluation.status, prA, status.onlyInThisOrder], names).toEqual(['conflict', aThenB ? b : a, true]);
+        expect([evaluation.status, prA, onlyInThisOrder], names).toEqual(['conflict', aThenB ? b : a, true]);
         count['conflict in one order'] += 1;
       } else {
-        expect([status.evaluation.status, status.onlyInThisOrder], names).toEqual(['conflict', undefined]);
+        expect([evaluation.status, onlyInThisOrder], names).toEqual(['conflict', undefined]);
         count.conflict += 1;
       }
     }
