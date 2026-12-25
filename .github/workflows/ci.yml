@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, claude/upbeat-heisenberg-kk2wz1] # TODO: only main
   pull_request:
 
 permissions:
