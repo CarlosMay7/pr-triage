@@ -128,23 +128,22 @@ function linkSubsumedPrs(attempts: Attempt[]): void {
   }
 }
 
-const SEVERITY: Record<MergeEvaluation['status'], number> = { conflict: 4, error: 2, timeout: 1, clean: 0 };
-const IGNORED_CONFLICT_SEVERITY = 3;
+const SEVERITY: Record<MergeEvaluation['status'], number> = { conflict: 3, error: 2, timeout: 1, clean: 0 };
 
-/** The result of a pair is the worst one of its orders. */
+/** The result of a pair is the worst one of its orders: between two conflicts, the one with more files that matter. */
 function toRecord(attempts: Attempt[], isHotFile: (file: string) => boolean): PairRecord {
-  const isIgnored = (evaluation: MergeEvaluation): boolean =>
-    evaluation.status === 'conflict' && conflictFiles(evaluation).every(isHotFile);
-  const severityOf = ({ evaluation }: Attempt): number =>
-    isIgnored(evaluation) ? IGNORED_CONFLICT_SEVERITY : SEVERITY[evaluation.status];
-
-  const { first, second, evaluation } = attempts.toSorted((a, b) => severityOf(b) - severityOf(a))[0];
-  const isClean = attempts.some((attempt) => attempt.evaluation.status === 'clean');
+  const countRelevant = ({ evaluation }: Attempt): number =>
+    conflictFiles(evaluation).filter((file) => !isHotFile(file)).length;
+  const [worst] = attempts.toSorted(
+    (a, b) => SEVERITY[b.evaluation.status] - SEVERITY[a.evaluation.status] || countRelevant(b) - countRelevant(a)
+  );
+  const isConflict = worst.evaluation.status === 'conflict';
+  const isCleanInTheOtherOrder = attempts.some(({ evaluation }) => evaluation.status === 'clean');
   return {
-    prA: first.diag.prNumber,
-    prB: second.diag.prNumber,
-    evaluation,
-    ...(evaluation.status === 'conflict' && isClean && { onlyInThisOrder: true }),
-    ...(isIgnored(evaluation) && { onlyIgnoredFiles: true }),
+    prA: worst.first.diag.prNumber,
+    prB: worst.second.diag.prNumber,
+    evaluation: worst.evaluation,
+    ...(isConflict && isCleanInTheOtherOrder && { onlyInThisOrder: true }),
+    ...(isConflict && countRelevant(worst) === 0 && { onlyIgnoredFiles: true }),
   };
 }
