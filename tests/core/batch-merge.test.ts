@@ -65,6 +65,18 @@ describe('BatchMergeCoordinator', () => {
       }
     });
 
+    it('is stopped when the session ends', async () => {
+      breakGit(project.dir, '*) exec sleep 5 ;;');
+      const sandbox = new GitSandbox(project.origin);
+      try {
+        const merge = new BatchMergeCoordinator({ sandbox }).evaluateBatch(tasks(clean));
+        sandbox.dispose();
+        await expect(merge).rejects.toThrow('aborted');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it.each([
       ['is killed', 'kill -9 $$', 'error'],
       ['hangs', 'exec sleep 20', 'timeout'],

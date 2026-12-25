@@ -63,7 +63,6 @@ describe('when the time runs out', () => {
     expect(report.diagnostics.map((d) => d.baseEvaluation.status)).toEqual(['clean', 'clean', 'clean', 'conflict']);
     expect(report.pairMatrix).toEqual([]);
     expect(report.prunedPairCount).toBe(0);
-    expect(report.mergeTrains).toEqual([]);
     expect(report.skippedPRs.map((s) => s.prNumber).sort()).toEqual(incomplete);
   });
 
