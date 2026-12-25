@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, claude/upbeat-heisenberg-kk2wz1] # TODO: only main
+    branches: [main]
   pull_request:
 
 permissions:
@@ -89,10 +89,16 @@ jobs:
           test "$PARTIAL" = false
           test "$(jq -r .repo "$REPORT")" = "$GITHUB_REPOSITORY"
 
-      - uses: ./
+      - name: Check this pull request against the merge queue
+        if: github.event_name == 'pull_request'
         id: queue
+        uses: ./
         with:
           mode: check-queue
-          pr-number: ${{ github.event.pull_request.number || 16 }}
+          pr-number: ${{ github.event.pull_request.number }}
           fail-on-blocked: false
-      - run: test -n "${{ steps.queue.outputs.verdict }}" && cat "${{ steps.queue.outputs.report-path }}"
+      - name: Check that there is a verdict
+        if: github.event_name == 'pull_request'
+        env:
+          VERDICT: ${{ steps.queue.outputs.verdict }}
+        run: test "$VERDICT" = ready || test "$VERDICT" = blocked
