@@ -37,6 +37,21 @@ describe('path profiles', () => {
     expect([canInteract(profileA, profileB), canInteract(profileB, profileA)]).toEqual([expected, expected]);
   });
 
+  it('are compared with everything when the base has deleted something that the branch changes', async () => {
+    const other = await profileOf({ files: { 'other.ts': 'other\n' } });
+    const profileOnBase = async (branch: Changes, base: Changes) => {
+      const head = project.commit('branch', { parents: [main], ...branch });
+      const moved = project.commit('moved', { parents: [main], ...base });
+      return buildPathProfile(new GitRunner(sandbox), [moved, moved], [moved, head]);
+    };
+    const deletesFile = { files: { 'src/a.ts': null } };
+    const addsToDir = { files: { 'docs/guide/more.md': 'more\n' } };
+
+    expect(canInteract(other, await profileOnBase(deletesFile, deletesFile))).toBe(true);
+    expect(canInteract(other, await profileOnBase(addsToDir, { files: { 'docs/guide/intro.md': null } }))).toBe(true);
+    expect(canInteract(other, await profileOnBase(deletesFile, addsToDir))).toBe(false);
+  });
+
   it('are not incomplete when git fails', async () => {
     await expect(buildPathProfile(new GitRunner(sandbox), [main, 'f'.repeat(40)])).rejects.toThrow('git diff-tree failed');
   });

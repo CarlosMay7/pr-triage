@@ -13,6 +13,7 @@ function createProject(): Project {
     'cart/a.ts': text({ 1: 'cart a' }),
     'cart/b.ts': text({ 1: 'cart b' }),
     'tools/run': 'run\n',
+    'legacy.ts': 'legacy code\n',
   });
   const old = project.sha('main');
   // `main` renames a file after some of the PRs were created
@@ -27,7 +28,7 @@ function createProject(): Project {
   open(5, { parents: [first], files: { 'app.ts': text({ 2: 'one and five' }) } });
   open(6, { parents: [old], files: { 'config.ts': text({ 1: 'config', 5: 'old' }) } });
   open(7, { files: { 'settings.ts': text({ 1: 'config', 5: 'new' }) } });
-  open(20, { files: { 'settings.ts': text({ 1: 'config', 9: 'new' }) } });
+  open(22, { files: { 'settings.ts': text({ 1: 'config', 9: 'new' }) } });
   open(8, { rename: { cart: 'basket' } });
   open(9, { files: { 'cart/new.ts': 'new\n' } });
   open(10, { files: { 'cart/a.ts': text({ 1: 'cart a', 8: 'changed' }) } });
@@ -38,9 +39,13 @@ function createProject(): Project {
   open(15, { files: { 'logo.png': Buffer.from([0, 1, 2, 15]) } });
   open(16, { files: { 'docs/guía 1.md': 'one\n' } });
   open(17, { files: { 'docs/guía 1.md': 'another\n' } });
+  // #21 and `main` delete the same file, and #20 adds one like it: for Git, #20 renames the file that #21 deletes
+  project.commit('main', { files: { 'legacy.ts': null } });
+  open(20, { files: { 'modern.ts': 'legacy code\n' } });
+  open(21, { parents: [main], files: { 'legacy.ts': null, 'cleanup.md': 'done\n' } });
   // Two branches merged into each other have two merge bases
   const side = project.commit('side', { parents: [old], files: { 'side.ts': text() } });
-  project.commit('main', { parents: [main, side], files: { 'side.ts': text() } });
+  project.commit('main', { parents: [project.sha('main'), side], files: { 'side.ts': text() } });
   const merged = { rename: { 'config.ts': 'settings.ts' }, files: { 'README.md': 'readme\n' } };
   const crossed = project.commit('crossed', { ...merged, parents: [side, main] });
   open(18, { parents: [crossed], files: { 'side.ts': text({ 3: 'crossed' }) } });

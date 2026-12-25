@@ -10,6 +10,11 @@ export interface PathProfile {
   parentDirs: Set<string>;
   /** Directories that stop existing: Git treats them as renamed and moves other PRs' new files. */
   vanishedDirs: Set<string>;
+  /**
+   * The PR touches something that the base has deleted or moved since the branch was created. Git looks for its
+   * new name among all the new files, also the ones of other PRs, so any of them could change the result.
+   */
+  interactsWithAll: boolean;
 }
 
 /**
@@ -30,52 +35,59 @@ export async function buildPathProfile(
     return res.stdout;
   };
 
-  const profile: PathProfile = {
-    changedFiles: new Set(),
-    files: new Set(),
-    parentDirs: new Set(),
-    vanishedDirs: new Set(),
-  };
-  await addDiff(git, profile, ...landed);
-  profile.changedFiles = new Set(profile.files);
-  if (branches) {
-    const [base, head] = branches;
-    // There are several merge bases when the two branches were merged into each other
-    const mergeBases = (await git(['merge-base', '--all', base, head])).split('\n').filter(Boolean);
-    for (const mergeBase of mergeBases) await addDiff(git, profile, mergeBase, head);
+  const result = await readDiff(git, ...landed);
+  const profile: PathProfile = { ...result, changedFiles: result.files, interactsWithAll: false };
+  if (!branches) return profile;
+
+  const [base, head] = branches;
+  // There are several merge bases when the two branches were merged into each other
+  const mergeBases = (await git(['merge-base', '--all', base, head])).split('\n').filter(Boolean);
+  for (const mergeBase of mergeBases) {
+    const own = await readDiff(git, mergeBase, head);
+    profile.files = profile.files.union(own.files);
+    profile.parentDirs = profile.parentDirs.union(own.parentDirs);
+    profile.vanishedDirs = profile.vanishedDirs.union(own.vanishedDirs);
+
+    const meanwhile = await readDiff(git, mergeBase, base);
+    profile.interactsWithAll ||=
+      !own.files.isDisjointFrom(meanwhile.deletedFiles) || !own.parentDirs.isDisjointFrom(meanwhile.vanishedDirs);
   }
   return profile;
 }
 
-/**
- * Whether two PRs could conflict. Only these pairs are merged; the rest are safe to skip because they
- * share no file, no file/directory path and no directory that one of them empties.
- */
+/** Whether two PRs could conflict. Only these pairs are merged: the others have nothing in common. */
 export function canInteract(a: PathProfile, b: PathProfile): boolean {
   return (
-    intersects(a.files, b.files) ||
-    intersects(a.files, b.parentDirs) ||
-    intersects(b.files, a.parentDirs) ||
-    intersects(a.vanishedDirs, b.parentDirs) ||
-    intersects(b.vanishedDirs, a.parentDirs)
+    a.interactsWithAll ||
+    b.interactsWithAll ||
+    !a.files.isDisjointFrom(b.files) ||
+    !a.files.isDisjointFrom(b.parentDirs) ||
+    !b.files.isDisjointFrom(a.parentDirs) ||
+    !a.vanishedDirs.isDisjointFrom(b.parentDirs) ||
+    !b.vanishedDirs.isDisjointFrom(a.parentDirs)
   );
+}
+
+interface Diff {
+  files: Set<string>;
+  deletedFiles: Set<string>;
+  parentDirs: Set<string>;
+  vanishedDirs: Set<string>;
 }
 
 type RunGit = (args: string[], stdin?: string) => Promise<string>;
 
-async function addDiff(git: RunGit, profile: PathProfile, from: string, to: string): Promise<void> {
+async function readDiff(git: RunGit, from: string, to: string): Promise<Diff> {
   const args = ['diff-tree', '-r', '--name-status', '--no-renames', '--ignore-submodules=none', '-z', from, to];
   const fields = (await git(args)).split('\0');
-  const dirsWithDeletions = new Set<string>();
+  const files = new Set<string>();
+  const deletedFiles = new Set<string>();
   for (let i = 0; i + 1 < fields.length; i += 2) {
-    const [status, file] = [fields[i], fields[i + 1]];
-    profile.files.add(file);
-    for (const dir of parentDirs(file)) {
-      profile.parentDirs.add(dir);
-      if (status === 'D') dirsWithDeletions.add(dir);
-    }
+    files.add(fields[i + 1]);
+    if (fields[i] === 'D') deletedFiles.add(fields[i + 1]);
   }
-  for (const dir of await missingDirs(git, to, [...dirsWithDeletions])) profile.vanishedDirs.add(dir);
+  const vanishedDirs = await missingDirs(git, to, [...parentDirsOf(deletedFiles)]);
+  return { files, deletedFiles, parentDirs: parentDirsOf(files), vanishedDirs: new Set(vanishedDirs) };
 }
 
 /** Which of `dirs` do not exist in `tree`. */
@@ -88,14 +100,10 @@ async function missingDirs(git: RunGit, tree: string, dirs: string[]): Promise<s
   return types.length === dirs.length ? dirs.filter((_, i) => types[i] !== 'tree') : dirs;
 }
 
-function intersects(a: Set<string>, b: Set<string>): boolean {
-  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
-  for (const item of small) if (large.has(item)) return true;
-  return false;
-}
-
-function parentDirs(file: string): string[] {
-  const dirs: string[] = [];
-  for (let i = file.indexOf('/'); i !== -1; i = file.indexOf('/', i + 1)) dirs.push(file.slice(0, i));
+function parentDirsOf(files: Iterable<string>): Set<string> {
+  const dirs = new Set<string>();
+  for (const file of files) {
+    for (let i = file.indexOf('/'); i !== -1; i = file.indexOf('/', i + 1)) dirs.add(file.slice(0, i));
+  }
   return dirs;
 }

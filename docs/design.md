@@ -35,7 +35,14 @@ The base branch is read from the remote too. The local one can be behind, and th
 
 ### Only merge the pairs that could conflict
 
-With 100 pull requests there are 4,950 pairs. Two of them can only conflict if they share a file, if one needs a directory where the other has a file, or if one empties a directory where the other has files. In the last case Git understands that the directory was renamed, and moves the files of the other one. `src/core/pruner.ts` compares the paths and discards the rest, which were from 60% to 95% of the pairs in the repositories that we have tried.
+With 100 pull requests there are 4,950 pairs, and most of them have nothing in common. `src/core/pruner.ts` compares the paths, and a pair is merged only if:
+
+- they change the same file;
+- one needs a directory where the other has a file;
+- one empties a directory where the other has files: for Git the directory was renamed, and it moves the files of the other one;
+- or one of them touches something that the base branch has deleted or moved since the branch was created. Git looks for the new name of that file among all the new files, so any other pull request can change the result.
+
+This discards from 60% to 95% of the pairs in the repositories that we have tried.
 
 ### Check the trains step by step
 
