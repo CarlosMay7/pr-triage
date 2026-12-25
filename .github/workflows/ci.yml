@@ -4,122 +4,87 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
-    name: Node ${{ matrix.node-version }} / ${{ matrix.env.os }} / Git ${{ matrix.env.git-version }}
-    runs-on: ${{ matrix.env.os }}
+    name: Node ${{ matrix.node }}, Git ${{ matrix.git }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22, 24]
-        env:
-          - os: ubuntu-latest
-            git-version: '2.40.4'
-          - os: ubuntu-latest
-            git-version: '2.45.4'
-          - os: ubuntu-latest
-            git-version: 'latest'
-          - os: windows-latest
-            git-version: 'default'
+        include:
+          - { os: ubuntu-latest, node: 22, git: 2.39.5 } # the oldest one that is supported
+          - { os: ubuntu-latest, node: 22, git: 2.45.4 }
+          - { os: ubuntu-latest, node: 22, git: latest }
+          - { os: ubuntu-latest, node: 24, git: latest }
+          - { os: windows-latest, node: 24, git: latest }
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v7
 
-      - name: Cache Git ${{ matrix.env.git-version }}
-        id: cache-git
-        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest'
-        uses: actions/cache@v4
+      - uses: actions/setup-node@v7
         with:
-          path: ~/.local/git-${{ matrix.env.git-version }}
-          key: git-source-${{ runner.os }}-${{ runner.arch }}-${{ matrix.env.git-version }}-v1
+          node-version: ${{ matrix.node }}
+          cache: npm
 
-      - name: Build and install Git ${{ matrix.env.git-version }}
-        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest' && steps.cache-git.outputs.cache-hit != 'true'
-        shell: bash
+      - name: Look for Git ${{ matrix.git }} in the cache
+        if: matrix.git != 'latest'
+        id: git
+        uses: actions/cache@v6
+        with:
+          path: ~/git-${{ matrix.git }}
+          key: git-${{ matrix.git }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build Git ${{ matrix.git }}
+        if: matrix.git != 'latest' && steps.git.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          GIT_VERSION="${{ matrix.env.git-version }}"
-          GIT_PREFIX="$HOME/.local/git-${GIT_VERSION}"
-          BUILD_DIR="$(mktemp -d)"
-          trap 'rm -rf "$BUILD_DIR"' EXIT
-
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            make gcc libz-dev libssl-dev libcurl4-openssl-dev libexpat1-dev xz-utils
+          sudo apt-get install -y -qq --no-install-recommends libz-dev libssl-dev libcurl4-openssl-dev libexpat1-dev
+          curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-${{ matrix.git }}.tar.xz | tar xJ -C "$RUNNER_TEMP"
+          make -s -C "$RUNNER_TEMP/git-${{ matrix.git }}" -j"$(nproc)" prefix="$HOME/git-${{ matrix.git }}" \
+            CFLAGS="-O2 -std=gnu11" NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 install
 
-          curl -fsSL --retry 3 \
-            "https://www.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz" \
-            -o "$BUILD_DIR/git.tar.xz"
-          tar -xf "$BUILD_DIR/git.tar.xz" -C "$BUILD_DIR" --strip-components=1
+      - name: Use Git ${{ matrix.git }}
+        if: matrix.git != 'latest'
+        run: echo "$HOME/git-${{ matrix.git }}/bin" >> "$GITHUB_PATH"
 
-          make -C "$BUILD_DIR" -j"$(nproc)" \
-            prefix="$GIT_PREFIX" \
-            CFLAGS="-O2 -std=gnu11" \
-            NO_GETTEXT=YesPlease \
-            NO_TCLTK=YesPlease \
-            NO_PERL=YesPlease \
-            NO_PYTHON=YesPlease \
-            all
-          make -C "$BUILD_DIR" \
-            prefix="$GIT_PREFIX" \
-            CFLAGS="-O2 -std=gnu11" \
-            NO_GETTEXT=YesPlease \
-            NO_TCLTK=YesPlease \
-            NO_PERL=YesPlease \
-            NO_PYTHON=YesPlease \
-            install
-
-      - name: Add Git ${{ matrix.env.git-version }} to PATH
-        if: matrix.env.os == 'ubuntu-latest' && matrix.env.git-version != 'latest'
+      - name: Check the version of Git
         shell: bash
+        run: git --version | grep -F "${{ matrix.git == 'latest' && 'git version' || matrix.git }}"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: Install the package like a user and run it
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          GIT_PREFIX="$HOME/.local/git-${{ matrix.env.git-version }}"
-          echo "$GIT_PREFIX/bin" >> "$GITHUB_PATH"
+          package="$PWD/$(npm pack --silent)"
+          cd "$(mktemp -d)"
+          npm install --silent --no-audit --no-fund "$package"
+          npx pr-triage --version
+          node -e "import('@carlosmay7/pr-triage').then(({ runTriage }) => { if (!runTriage) process.exit(1) })"
 
-      - name: Verify Git version
-        shell: bash
+  action:
+    name: Run the Action in this repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7 # shallow: the Action has to complete it
+      - uses: ./
+        id: triage
+      - name: Check the outputs
+        env:
+          PARTIAL: ${{ steps.triage.outputs.partial }}
+          REPORT: ${{ steps.triage.outputs.report-path }}
         run: |
-          set -euo pipefail
-          INSTALLED="$(git --version)"
-          echo "Git binary: $(command -v git)"
-          echo "Git version: $INSTALLED"
-          EXPECTED="${{ matrix.env.git-version }}"
-          if [[ "$EXPECTED" != "latest" && "$EXPECTED" != "default" ]]; then
-            if [[ "$INSTALLED" != "git version ${EXPECTED}"* ]]; then
-              echo "::error::Expected Git ${EXPECTED}, got ${INSTALLED}"
-              exit 1
-            fi
-          fi
-
-      - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node-version }}
-          cache: 'npm'
-
-      - name: Show Node.js and npm versions
-        run: |
-          node --version
-          npm --version
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build TypeScript
-        run: npm run build
-
-      - name: Run Vitest Suite
-        run: npm test
+          test "$PARTIAL" = false
+          test "$(jq -r .repo "$REPORT")" = "$GITHUB_REPOSITORY"
