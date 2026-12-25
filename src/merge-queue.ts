@@ -94,7 +94,7 @@ export async function checkAgainstMergeQueue(options: CheckMergeQueueOptions): P
     if (!base) throw new Error(`Branch "${branch}" does not exist in ${options.owner}/${options.repo}`);
 
     const budget = new Budget(options.timeBudgetMs ?? DEFAULT_TIME_BUDGET_MS);
-    const coordinator = new BatchMergeCoordinator({ sandbox, attributesFrom: base.sha });
+    const coordinator = new BatchMergeCoordinator({ sandbox });
     const mergeAfter = async (ours: string, pr: PullRequestRef): Promise<MergeEvaluation> => {
       const labels: [string, string] = [ours === base.sha ? branch : 'the queue', `#${pr.number} (${pr.headRefName})`];
       const task = { id: 'merge', ours, theirs: pr.headSha, labels };

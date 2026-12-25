@@ -76,7 +76,11 @@ export class Project {
   }
 
   public [Symbol.dispose](): void {
-    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 5 });
+    try {
+      fs.rmSync(this.dir, { recursive: true, force: true });
+    } catch {
+      // Windows does not delete a directory that a process is still using
+    }
   }
 
   private defaults() {

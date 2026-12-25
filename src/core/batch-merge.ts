@@ -8,7 +8,7 @@ import { assertOid } from './git-runner.js';
 import type { GitSandbox } from './git-sandbox.js';
 
 const MAX_PROCESSES = 4;
-/** Merges per process. Older Git versions print nothing until the end, so a crash loses the whole batch. */
+/** Merges per process. Before Git 2.49, it prints nothing until the end, so a crash loses the whole batch. */
 const MAX_BATCH = 10;
 const MIN_STALL_MS = 1000;
 const RECORD_END = Buffer.from([0, 0]);
@@ -24,11 +24,6 @@ export interface MergeTask {
 
 export interface BatchMergeOptions {
   sandbox: GitSandbox;
-  /**
-   * Commit whose .gitattributes apply. Without it Git reads them from the checked-out branch.
-   * Ignored by Git 2.40.
-   */
-  attributesFrom?: string;
   concurrency?: number;
   now?: () => number;
 }
@@ -116,11 +111,11 @@ export class BatchMergeCoordinator {
   }
 
   private mergeTree(tasks: MergeTask[], { deadlineMs, stallMs, signal }: Limits): Promise<ProcessRun> {
-    const { sandbox, attributesFrom } = this.options;
+    const { sandbox } = this.options;
     return new Promise((resolve, reject) => {
       const child = spawn('git', ['merge-tree', '--write-tree', '--stdin', '-z'], {
-        cwd: sandbox.repoDir,
-        env: { ...sandbox.getEnv(), ...(attributesFrom && { GIT_ATTR_SOURCE: attributesFrom }) },
+        cwd: sandbox.emptyWorkTree,
+        env: sandbox.getMergeEnv(),
         signal,
         killSignal: 'SIGKILL',
       });

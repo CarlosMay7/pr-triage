@@ -36,8 +36,8 @@ function createProject(): Project {
   open(13, { files: { 'tools/run': 'run faster\n' } });
   open(14, { files: { 'logo.png': Buffer.from([0, 1, 2, 14]) } });
   open(15, { files: { 'logo.png': Buffer.from([0, 1, 2, 15]) } });
-  open(16, { files: { 'docs/guía "1".md': 'one\n' } });
-  open(17, { files: { 'docs/guía "1".md': 'another\n' } });
+  open(16, { files: { 'docs/guía 1.md': 'one\n' } });
+  open(17, { files: { 'docs/guía 1.md': 'another\n' } });
   // Two branches merged into each other have two merge bases
   const side = project.commit('side', { parents: [old], files: { 'side.ts': text() } });
   project.commit('main', { parents: [main, side], files: { 'side.ts': text() } });
@@ -120,8 +120,8 @@ function compareWithReality(project: Project, report: BaseBranchReport, method: 
   }
 
   for (const { orderedPrNumbers, combinedTreeOid } of report.mergeTrains) {
-    let last: Merged | null = null;
-    for (const prNumber of orderedPrNumbers) last = real.merge(last?.commit ?? report.baseSha, prNumber)!;
+    const base: Merged | null = { commit: report.baseSha, tree: report.baseTreeOid };
+    const last = orderedPrNumbers.reduce<Merged | null>((tip, prNumber) => tip && real.merge(tip.commit, prNumber), base);
     expect(last?.tree, `train ${orderedPrNumbers.join()}`).toBe(combinedTreeOid);
   }
   expect(trainsOf(report).flat().sort((a, b) => a - b)).toEqual([...landed.keys()]);

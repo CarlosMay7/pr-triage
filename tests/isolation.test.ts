@@ -1,13 +1,12 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { withTriageSession } from '../src/session.js';
 import type { TriageReport } from '../src/types.js';
 import { git, pairResults, Project, trainsOf } from './helpers/project.js';
 import { text } from './helpers/text.js';
-
-const gitMinor = Number(/\d+\.(\d+)/.exec(git('.', '--version'))![1]);
 
 /** Path and content of every file of a directory. */
 function snapshot(dir: string): Record<string, string> {
@@ -45,37 +44,31 @@ describe('the clone of the user', () => {
 
   it('does not change the results with its settings, attributes or merge drivers', async () => {
     using project = new Project({
-      '.gitattributes': 'package-lock.json merge=ours\n',
+      '.gitattributes': 'package-lock.json merge=ours\nCHANGELOG.md merge=union\n',
       'package-lock.json': text(),
       'CHANGELOG.md': text(),
+      'app.ts': text(),
       'old/a.ts': text(),
     });
-    for (const n of [1, 2]) {
-      project.openPr(n, { files: { 'package-lock.json': text({ 2: `${n}` }), 'CHANGELOG.md': text({ 1: `${n}` }) } });
+    // Two PRs for each file: GitHub ignores .gitattributes, so all of them conflict
+    const files = ['package-lock.json', 'CHANGELOG.md', 'app.ts'];
+    for (const [i, file] of files.entries()) {
+      for (const n of [1, 2]) project.openPr(2 * i + n, { files: { [file]: text({ 2: `${n}` }) } });
     }
-    project.openPr(3, { rename: { old: 'new' } });
-    project.openPr(4, { files: { 'old/a.ts': text({ 5: 'four' }), 'old/b.ts': 'four\n' } });
+    project.openPr(7, { rename: { old: 'new' } });
+    project.openPr(8, { files: { 'old/a.ts': text({ 5: 'eight' }), 'old/b.ts': 'eight\n' } });
     const expected = results(await project.analyze());
-    expect(expected.pairs).toEqual({ '1-2': 'conflict', '3-4': 'conflict' });
+    expect(expected.pairs).toEqual({ '1-2': 'conflict', '3-4': 'conflict', '5-6': 'conflict', '7-8': 'conflict' });
 
     const config = (key: string, value: string) => git(project.clone, 'config', key, value);
-    config('merge.ours.driver', 'true'); // the recipe of the Git book: GitHub does not have this driver
+    config('merge.ours.driver', 'true'); // the recipe of the Git book
+    config('merge.default', 'union');
     config('merge.renames', 'false');
     config('merge.directoryRenames', 'true');
     config('user.useConfigOnly', 'true');
     config('core.attributesFile', path.join(project.dir, 'attributes'));
-    fs.writeFileSync(path.join(project.dir, 'attributes'), 'CHANGELOG.md merge=union\n');
-
-    expect(results(await project.analyze())).toEqual(expected);
-  });
-
-  it.skipIf(gitMinor < 41)('does not change the results with the branch that is checked out', async () => {
-    using project = new Project({ 'CHANGELOG.md': text() });
-    project.openPr(1, { files: { 'CHANGELOG.md': text({ 2: 'one' }) } });
-    project.openPr(2, { files: { 'CHANGELOG.md': text({ 2: 'two' }) } });
-    const expected = results(await project.analyze());
-
-    fs.writeFileSync(path.join(project.clone, '.gitattributes'), 'CHANGELOG.md merge=union\n');
+    fs.writeFileSync(path.join(project.dir, 'attributes'), '* merge=union\n');
+    fs.writeFileSync(path.join(project.clone, '.gitattributes'), '* merge=union\n');
 
     expect(results(await project.analyze())).toEqual(expected);
   });
@@ -112,7 +105,7 @@ describe('the clone of the user', () => {
     project.openPr(1, { files: { 'app.ts': text({ 2: 'one' }) } });
     project.commit('main', { files: { 'app.ts': text({ 2: 'main' }) } });
     const shallow = path.join(project.dir, 'shallow');
-    git(project.dir, 'clone', '-q', '--depth=1', `file://${project.origin}`, shallow);
+    git(project.dir, 'clone', '-q', '--depth=1', pathToFileURL(project.origin).href, shallow);
 
     await expect(project.analyze({ repoDir: shallow })).rejects.toThrow(/clone is shallow.*--ci/);
     const report = await project.analyzeMain({ repoDir: shallow, ciMode: true });
@@ -142,15 +135,15 @@ describe('the temporary files', () => {
   async function filesAround(during: () => void): Promise<{ before: boolean; after: boolean; atTheEnd: boolean }> {
     using project = new Project({ 'app.ts': text() });
     const options = { owner: 'acme', repo: 'shop', repoDir: project.clone };
-    let scratch = '';
+    let temp = '';
     const seen = { before: false, after: true };
     await withTriageSession(options, async ({ sandbox }) => {
-      scratch = sandbox.scratchObjDir;
-      seen.before = fs.existsSync(scratch);
+      temp = sandbox.tempDir;
+      seen.before = fs.existsSync(temp);
       during();
-      seen.after = fs.existsSync(scratch);
+      seen.after = fs.existsSync(temp);
     }).catch(() => undefined);
-    return { ...seen, atTheEnd: fs.existsSync(scratch) };
+    return { ...seen, atTheEnd: fs.existsSync(temp) };
   }
 
   it('are deleted at the end, also when the analysis fails', async () => {

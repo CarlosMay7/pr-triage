@@ -43,8 +43,8 @@ export class GitRunner {
       throw new Error(`Unable to parse git version from: "${stdout.trim()}"`);
     }
     const [major, minor] = [Number(match[1]), Number(match[2])];
-    if (major < 2 || (major === 2 && minor < 40)) {
-      throw new Error(`Git ${major}.${minor} is not supported. pr-triage requires Git >= 2.40. Please update Git.`);
+    if (major < 2 || (major === 2 && minor < 39)) {
+      throw new Error(`Git ${major}.${minor} is not supported: pr-triage needs Git 2.39 or later`);
     }
     return stdout.trim();
   }

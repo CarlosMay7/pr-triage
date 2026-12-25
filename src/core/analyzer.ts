@@ -86,7 +86,7 @@ export class TriageAnalyzer {
     budget: Budget
   ): Promise<BaseBranchReport> {
     const { runner, sandbox, concurrency, mergeMethod } = this;
-    const coordinator = new BatchMergeCoordinator({ sandbox, attributesFrom: base.sha, concurrency, now: budget.now });
+    const coordinator = new BatchMergeCoordinator({ sandbox, concurrency, now: budget.now });
     const skipped = new SkippedPrs();
     const context: BaseContext = { base, budget, coordinator, skipped };
 

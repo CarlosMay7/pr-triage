@@ -20,7 +20,7 @@ describe('GitRunner', () => {
   });
 
   it('stops a command that takes too long', async () => {
-    const slow = runner.exec(['-c', 'alias.wait=!sleep 5', 'wait'], { timeout: 200 });
+    const slow = runner.exec(['-c', 'alias.wait=!sleep 2', 'wait'], { timeout: 100 });
     await expect(slow).rejects.toThrow(GitTimeoutError);
   });
 
@@ -30,9 +30,9 @@ describe('GitRunner', () => {
   });
 
   it.each([
-    ['git version 2.40.0', true],
+    ['git version 2.39.5 (Apple Git-154)', true],
     ['git version 2.52.0.windows.1', true],
-    ['git version 2.39.5 (Apple Git-154)', false],
+    ['git version 2.38.1', false],
     ['git version 1.99.9', false],
     ['git version 3.0.0', true],
   ])('%s: supported: %s', async (stdout, supported) => {
@@ -40,6 +40,6 @@ describe('GitRunner', () => {
       public override exec = async () => ({ stdout: `${stdout}\n`, stderr: '', exitCode: 0 });
     }
     const version = new FakeRunner(sandbox).getVersion();
-    await (supported ? expect(version).resolves.toBe(stdout) : expect(version).rejects.toThrow('requires Git >= 2.40'));
+    await (supported ? expect(version).resolves.toBe(stdout) : expect(version).rejects.toThrow('needs Git 2.39 or later'));
   });
 });
