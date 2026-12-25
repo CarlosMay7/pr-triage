@@ -46,7 +46,7 @@ With 100 pull requests there are 4,950 pairs, and most of them have nothing in c
 - one of the branches and the base were merged into each other, so Git has several commits to compare from;
 - or one of them touches something that the base branch has deleted or moved since the branch was created. Git looks for the new name of that file among all the new files, so any other pull request can change the result.
 
-This discards from 60% to 95% of the pairs in the repositories that we have tried.
+With 100 pull requests of vitest, this discards 94% of the pairs.
 
 ### Check the trains step by step
 

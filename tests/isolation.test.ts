@@ -32,6 +32,7 @@ describe('the clone of the user', () => {
     project.commit('main', { files: { 'new.ts': 'new\n' } });
     // Settings that make a normal fetch write references, tags or maintenance files
     git(project.clone, 'config', '--add', 'remote.origin.fetch', '+refs/pull/*/head:refs/remotes/origin/pr/*');
+    git(project.clone, 'config', '--add', 'remote.origin.fetch', '+*:refs/remotes/all/*');
     git(project.clone, 'config', 'remote.origin.tagOpt', '--tags');
     git(project.clone, 'config', 'gc.auto', '1');
     git(project.clone, 'config', 'gc.autoDetach', 'false');
