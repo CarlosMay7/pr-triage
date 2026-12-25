@@ -67,6 +67,17 @@ printf '%s\\n' "$input" | git "$@"
       vi.stubEnv('PATH', `${bin}:${realPath}`);
     }
 
+    it('repeats once a merge that fails, because it can be temporary', async () => {
+      const mark = path.join(project.dir, 'already-failed');
+      breakGit(conflicting, `[ -f '${mark}' ] || { touch '${mark}'; echo 'fatal: unable to write file' >&2; exit 128; }`);
+      try {
+        const results = await evaluate(tasks(clean, conflicting, clean), { concurrency: 1 });
+        expect(results).toEqual(['clean', 'conflict', 'clean']);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it.each([
       ['is killed', 'kill -9 $$', 'error'],
       ['hangs', 'exec sleep 20', 'timeout'],

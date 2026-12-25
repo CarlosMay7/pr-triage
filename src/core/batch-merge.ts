@@ -4,6 +4,7 @@ import type { MergeEvaluation } from '../types.js';
 import { parseMergeTreeBlock } from './binary-parser.js';
 import { clampTimer } from './budget.js';
 import { mapWithConcurrency } from './concurrency.js';
+import { isInconclusive } from './evaluation.js';
 import { assertOid } from './git-runner.js';
 import type { GitSandbox } from './git-sandbox.js';
 
@@ -90,6 +91,7 @@ export class BatchMergeCoordinator {
   private async runBatch(tasks: MergeTask[], limits: Limits): Promise<MergeEvaluation[]> {
     const results: MergeEvaluation[] = [];
     let oneByOne = false;
+    let repeated: MergeTask | undefined;
     while (results.length < tasks.length) {
       if (this.now() >= limits.deadlineMs) {
         results.push({ status: 'timeout' });
@@ -99,8 +101,14 @@ export class BatchMergeCoordinator {
       const run = await this.mergeTree(batch, limits);
       results.push(...run.results);
       if (run.results.length === batch.length) continue;
+
+      const failed = tasks[results.length];
       if (run.culpritUnknown && batch.length > 1) {
         // Repeat one task at a time until the one that fails is found
+        oneByOne = true;
+      } else if (run.failure.status === 'error' && isInconclusive(run.failure) && repeated !== failed) {
+        // It can be temporary: a download that is cut or, in Windows, two processes writing the same object
+        repeated = failed;
         oneByOne = true;
       } else {
         results.push(run.failure);

@@ -59,14 +59,6 @@ jobs:
         shell: bash
         run: git --version | grep -F "${{ matrix.git == 'latest' && 'git version' || matrix.git }}"
       - run: npm ci
-      - name: Diagnose (temporary)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          export DIAG_OUT="$RUNNER_TEMP/diag.txt"
-          npx vitest run tests/diagnose.test.ts || true
-          echo "DIAG concurrency:"; cat "$DIAG_OUT" || true
-
       - run: npm run typecheck
       - run: npm test
 
@@ -96,3 +88,11 @@ jobs:
         run: |
           test "$PARTIAL" = false
           test "$(jq -r .repo "$REPORT")" = "$GITHUB_REPOSITORY"
+
+      - uses: ./
+        id: queue
+        with:
+          mode: check-queue
+          pr-number: ${{ github.event.pull_request.number || 16 }}
+          fail-on-blocked: false
+      - run: test -n "${{ steps.queue.outputs.verdict }}" && cat "${{ steps.queue.outputs.report-path }}"

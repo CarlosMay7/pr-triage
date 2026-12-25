@@ -133,7 +133,8 @@ function compareWithReality(project: Project, report: BaseBranchReport, method: 
   return count;
 }
 
-describe('the results are the same as with real merges', () => {
+// Nothing here depends on the system, and starting hundreds of processes takes a minute in Windows
+describe.skipIf(process.platform === 'win32')('the results are the same as with real merges', () => {
   it('for every PR, pair and train', { timeout: 120_000 }, async () => {
     using project = createProject();
     const report = await project.analyzeMain();
