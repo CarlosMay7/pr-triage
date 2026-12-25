@@ -158,7 +158,8 @@ describe('the temporary files', () => {
     const keepAlive = () => undefined;
     process.on(signal, keepAlive); // without other listeners the signal ends the process, which here is the test runner
     try {
-      expect(await filesAround(() => process.emit(signal))).toEqual({ before: true, after: false, atTheEnd: false });
+      const interrupt = () => process.emit(signal, signal);
+      expect(await filesAround(interrupt)).toEqual({ before: true, after: false, atTheEnd: false });
     } finally {
       process.off(signal, keepAlive);
     }

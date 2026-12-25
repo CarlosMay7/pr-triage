@@ -66,9 +66,6 @@ jobs:
           export DIAG_OUT="$RUNNER_TEMP/diag.txt"
           npx vitest run tests/diagnose.test.ts || true
           echo "DIAG concurrency:"; cat "$DIAG_OUT" || true
-          for name in "is not modified" "does not change the results" "keeps the settings" "can be a subdirectory" "has to be complete" "has to be of the repository" "are deleted at the end" "are deleted when SIGINT" "are deleted when SIGTERM"; do
-            npx vitest run tests/isolation.test.ts -t "$name" > "$RUNNER_TEMP/one.txt" 2>&1 && echo "DIAG ok: $name" || { echo "DIAG FAILED: $name"; tail -40 "$RUNNER_TEMP/one.txt"; }
-          done
 
       - run: npm run typecheck
       - run: npm test
