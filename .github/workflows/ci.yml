@@ -58,31 +58,18 @@ jobs:
       - name: Check the version of Git
         shell: bash
         run: git --version | grep -F "${{ matrix.git == 'latest' && 'git version' || matrix.git }}"
+      - run: npm ci
       - name: Diagnose (temporary)
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/diag.mjs" <<'JS'
-          import * as fs from 'node:fs';
-          import * as path from 'node:path';
-          const [, , what] = process.argv;
-          const root = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'diag-'));
-          const make = (name) => { const d = path.join(root, name, 'x'); fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'f'), 'f'); };
-          if (what === 'sync-ascii') { make('a b'); fs.rmSync(root, { recursive: true, force: true }); }
-          if (what === 'sync-accent') { make('it\u0027s; \u00f1'); fs.rmSync(root, { recursive: true, force: true }); }
-          if (what === 'sync-inside-accent') { make('\u00f1'); fs.rmSync(path.join(root, '\u00f1'), { recursive: true, force: true }); }
-          if (what === 'async-accent') { make('it\u0027s; \u00f1'); await fs.promises.rm(root, { recursive: true, force: true }); }
-          if (what === 'sync-readonly') { make('r'); fs.chmodSync(path.join(root, 'r', 'x', 'f'), 0o444); fs.rmSync(root, { recursive: true, force: true }); }
-          if (what === 'sigint') { process.once('SIGINT', () => {}); process.on('SIGINT', () => {}); process.emit('SIGINT'); }
-          if (what === 'sigterm') { process.once('SIGTERM', () => {}); process.on('SIGTERM', () => {}); process.emit('SIGTERM'); }
-          console.log(what, 'finished; directory left:', fs.existsSync(root));
-          process.exit(0);
-          JS
-          for what in sync-ascii sync-accent sync-inside-accent async-accent sync-readonly sigint sigterm; do
-            node "$RUNNER_TEMP/diag.mjs" $what || echo "$what: EXIT CODE $?"
+          export DIAG_OUT="$RUNNER_TEMP/diag.txt"
+          npx vitest run tests/diagnose.test.ts || true
+          echo "DIAG concurrency:"; cat "$DIAG_OUT" || true
+          for name in "is not modified" "does not change the results" "keeps the settings" "can be a subdirectory" "has to be complete" "has to be of the repository" "are deleted at the end" "are deleted when SIGINT" "are deleted when SIGTERM"; do
+            npx vitest run tests/isolation.test.ts -t "$name" > "$RUNNER_TEMP/one.txt" 2>&1 && echo "DIAG ok: $name" || { echo "DIAG FAILED: $name"; tail -40 "$RUNNER_TEMP/one.txt"; }
           done
 
-      - run: npm ci
       - run: npm run typecheck
       - run: npm test
 
