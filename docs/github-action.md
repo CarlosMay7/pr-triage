@@ -52,14 +52,14 @@ name: Merge queue check
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited] # edited: the base branch can change
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: merge-queue-check-${{ github.event.pull_request.number }}
+  group: merge-queue-check-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -79,7 +79,7 @@ jobs:
 
 The step fails unless the pull request is ready. With `fail-on-blocked: false` it only informs, and the next steps can use the `verdict` output: `ready`, `blocked` or `unknown`.
 
-- **Use it as advice, not as a required check.** The result is of the moment when it ran, and the queue changes later. If you do make it required, add `merge_group:` to the triggers and skip the job for that event (`if: github.event_name == 'pull_request'`): GitHub counts a skipped job as passed, and without the trigger the queue would wait for it forever.
+- **Use it as advice, not as a required check.** The result is of the moment when it ran, and the queue changes later. If you do make it required, add `merge_group:` to the triggers and skip the job for that event (`if: github.event_name == 'pull_request'`): GitHub counts a skipped job as passed, and without the trigger the queue would wait for it until it times out.
 - To post the result in the pull request, add `post-comment: true` to the inputs and `pull-requests: write` to the permissions.
 - If the token cannot read the merge queue, the step fails and says so. Use the `token` input with one that can.
 

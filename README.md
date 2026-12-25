@@ -35,14 +35,14 @@ $ pr-triage analyze
 You need Node.js 22 or later, Git 2.39 or later, and a clone of the repository.
 
 ```bash
-npx github:CarlosMay7/pr-triage analyze
+npx --allow-git=root github:CarlosMay7/pr-triage analyze
 ```
 
 ```bash
-npx github:CarlosMay7/pr-triage check-queue --pr 42
+npx --allow-git=root github:CarlosMay7/pr-triage check-queue --pr 42
 ```
 
-It reads the token from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`. These are the options that you may need; `--help` has all of them, with the exit codes:
+`--allow-git=root` lets npm 12 install from GitHub; the older versions ignore it. The token is read from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`. These are the options that you may need; `--help` has all of them, with the exit codes:
 
 | Option | When to use it |
 |---|---|
@@ -75,6 +75,7 @@ It writes the report to the summary of the job. See the [complete workflows](./d
 | subsumed | It adds nothing once the other one is merged. |
 | stacked | Its base branch is the branch of another pull request. |
 | stale | It is many commits behind its base branch (more than 10 by default). |
+| draft | GitHub does not merge it until it is ready for review, so it is not in the trains. |
 | merge train | These pull requests merge one after another, in this order, without conflicts. |
 
 `check-queue` answers *ready*, *blocked*, or *unknown* when something could not be evaluated, which is never a green light.
@@ -91,6 +92,6 @@ It writes the report to the summary of the job. See the [complete workflows](./d
 - [How it works, and why](./docs/design.md)
 - [GitHub Action: workflows, permissions and security](./docs/github-action.md)
 
-To work on the code: `npm ci`, `npm test` and `npm run typecheck`. Then try it on any clone with `node dist/cli/index.js analyze --cwd ../some-repo`.
+To work on the code: `npm ci`, `npm test` and `npm run typecheck`. To try your changes on any clone: `npm run build` and `node dist/cli/index.js analyze --cwd ../some-repo`.
 
 [MIT](./LICENSE) © 2026 [Carlos May](https://github.com/CarlosMay7)

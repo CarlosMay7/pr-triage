@@ -21,7 +21,9 @@ The question is what GitHub will do, so every step does what GitHub does. After 
 
 This matters for stacked pull requests. If #2 was created from the branch of #1, a merge commit keeps the history of #1, and #2 merges cleanly afterwards. A squash replaces that history with a new commit, and the same #2 can conflict. That is why the merge method is an option (`src/core/landing.ts`).
 
-`tests/real-merges.test.ts` compares the results with `git merge` in a normal checkout, for every pair and train of twenty pull requests that rename, move, delete and edit the same files.
+The order can matter too. If `main` has already copied a file to another directory, #1 deletes the old one, and #2 edits it from an older branch, there is a conflict only when #2 lands first. So when one of the branches is behind its base, the pair is merged in both orders, and the report says which one fails.
+
+`tests/real-merges.test.ts` compares the results with `git merge` in a normal checkout, for every pair and train of a group of pull requests that rename, move, delete and edit the same files.
 
 ### Never touch the clone
 
@@ -40,6 +42,7 @@ With 100 pull requests there are 4,950 pairs, and most of them have nothing in c
 - they change the same file;
 - one needs a directory where the other has a file;
 - one empties a directory where the other has files: for Git the directory was renamed, and it moves the files of the other one;
+- they share commits that are not in the base: Git compares them from those commits, and not from the base;
 - or one of them touches something that the base branch has deleted or moved since the branch was created. Git looks for the new name of that file among all the new files, so any other pull request can change the result.
 
 This discards from 60% to 95% of the pairs in the repositories that we have tried.
