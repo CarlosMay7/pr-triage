@@ -1,0 +1,42 @@
+=================================================================
+🚦 PR TRIAGE: acme/shop
+   Git 2.52.0 | Merge method: merge | Time: 1234ms
+=================================================================
+
+  [PARTIAL] Some results are missing.
+  [SKIPPED] #9: the conflicts with other pull requests are not listed, because of the maximum number of files
+  [SKIPPED] #11: the base branch does not exist
+  [WARNING] Branch "gone" does not exist on the remote: its pull requests were not analyzed.
+
+Target Base: main (cbc02ab2)
+-----------------------------------------------------------------
+  [CLEAN]    #1 "Add coupons" by @ana [dup(#10), subsumed(#7)]
+  [CLEAN]    #2 "Add gift cards" by @dev [draft]
+  [CLEAN]    #3 "Update zod" by @renovate
+  [CONFLICT] #4 "Change the timeout" by @dev [stale(-1)]
+             config.ts
+  [NO-OP]    #5 "Already merged" by @ghost [stale(-1)]
+  [ERROR]    #6 "Imported from elsewhere" by @dev [stale(-2)]
+             the branches share no history
+  [CLEAN]    #7 "More coupons" by @dev [draft, includes(#1)]
+  [CLEAN]    #9 "Big change" by @dev
+  [CLEAN]    #10 "Coupons, again" by @dev [dup(#1), subsumed(#7)]
+  [CLEAN]    #12 "Remove what is now in lib" by @dev
+  [CLEAN]    #13 "Fix the dates" by @dev [stale(-1)]
+
+  💥 Cross-PR Conflicts:
+     #1 vs #2 -> app.ts
+     #2 vs #7 -> app.ts
+     #2 vs #10 -> app.ts
+     #13 vs #12 (only if #13 lands first) -> date.ts
+     Only in ignored files: #2 vs #3
+
+  🚂 Candidate Merge Trains:
+     1. #1 -> #3 -> #9 -> #10 -> #12 -> #13 (7 files)
+
+Target Base: branch-1 (780f95cc)
+-----------------------------------------------------------------
+  [CLEAN]    #8 "Coupon form" by @dev [stacked(#1)]
+
+  🚂 Candidate Merge Trains:
+     1. #8 (1 file)

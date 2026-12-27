@@ -1,382 +1,114 @@
-import { describe, it, expect } from 'vitest';
-import { MarkdownFormatter } from '../src/formatters/markdown.js';
-import { ConsoleFormatter } from '../src/formatters/console.js';
-import { TriageReport } from '../src/types.js';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { listFiles } from '../src/core/evaluation.js';
+import { formatMergeQueueConsole, formatTriageConsole } from '../src/formatters/console.js';
+import { formatMergeQueueMarkdown, formatTriageMarkdown } from '../src/formatters/markdown.js';
+import { truncateLines } from '../src/formatters/text.js';
+import type { MergeQueueCheckReport } from '../src/merge-queue.js';
+import type { TriageReport } from '../src/types.js';
+import { Project } from './helpers/project.js';
+import { text } from './helpers/text.js';
 
-describe('Markdown and Console Formatters', () => {
-  it('sanitizes dangerous @mentions and pipe characters', () => {
-    expect(MarkdownFormatter.sanitize('@octocat/core-team')).toBe('@\u200boctocat/core-team');
-    expect(MarkdownFormatter.sanitize('Fix | security vulnerability')).toBe('Fix \\| security vulnerability');
+const SAME_IN_EVERY_RUN = { executionTimeMs: 1234, timestamp: '2026-01-01T00:00:00.000Z', gitVersion: 'git version 2.52.0' };
+
+/** The two reports of a project, with something to say in every section. */
+async function createReports(): Promise<{ triage: TriageReport; queue: MergeQueueCheckReport }> {
+  using project = new Project({ 'app.ts': text(), 'config.ts': text(), 'date.ts': text(), 'package-lock.json': text() });
+  const old = project.sha('main');
+  project.commit('main', { files: { 'config.ts': text({ 5: 'main' }), 'lib/date.ts': text() } });
+  const first = project.openPr(1, { title: 'Add coupons', author: 'ana', files: { 'app.ts': text({ 2: 'one' }) } });
+  project.openPr(2, { title: 'Add gift cards', isDraft: true, files: { 'app.ts': text({ 2: 'two' }), 'package-lock.json': text({ 3: 'two' }) } });
+  project.openPr(3, { title: 'Update zod', author: 'renovate', files: { 'package-lock.json': text({ 3: 'three' }) } });
+  project.openPr(4, { title: 'Change the timeout', parents: [old], files: { 'config.ts': text({ 5: 'four' }) } });
+  project.openPr(5, { title: 'Already merged', author: null, parents: [old], files: { 'config.ts': text({ 5: 'main' }) } });
+  project.openPr(6, { title: 'Imported from elsewhere', parents: [], files: { 'other.ts': 'other\n' } });
+  project.openPr(7, { title: 'More coupons', isDraft: true, parents: [first], files: { 'more.ts': 'more\n' } });
+  project.openPr(8, { title: 'Coupon form', baseRefName: 'branch-1', files: { 'form.ts': 'form\n' } });
+  project.openPr(9, { title: 'Big change', files: { 'a.ts': 'a\n', 'b.ts': 'b\n', 'c.ts': 'c\n', 'd.ts': 'd\n' } });
+  project.openPr(10, { title: 'Coupons, again', files: { 'app.ts': text({ 2: 'one' }) } });
+  project.openPr(11, { title: 'Old target', baseRefName: 'gone', parents: [old], files: { 'gone.ts': 'gone\n' } });
+  project.openPr(12, { title: 'Remove what is now in lib', files: { 'date.ts': null } });
+  project.openPr(13, { title: 'Fix the dates', parents: [old], files: { 'date.ts': text({ 2: 'fixed' }) } });
+  project.queues.main = { prs: [3, 1, 6], mergeMethod: 'SQUASH' };
+
+  const triage = await project.analyze({ staleThreshold: 0, maxFilesPerPR: 3, ignoreHotFiles: ['*-lock.json'] });
+  const queue = await project.checkQueue(2);
+  return { triage: { ...triage, ...SAME_IN_EVERY_RUN }, queue: { ...queue, ...SAME_IN_EVERY_RUN } };
+}
+
+/** What someone could write in a title, a branch, a file name... */
+const HOSTILE = '|@admin <img src=x> [a](//x) https://x.io _www.x.io `b` \n# c \x1b[2Jd\x1b]0;e\x07 \u202ef \\|';
+
+/** Adds it to every text that a contributor can choose, or that git can repeat. */
+function poison<T>(report: T): T {
+  const chosen = ['title', 'author', 'headRefName', 'baseRefName', 'branch', 'paths', 'conflictsWithCandidate', 'reasons', 'warnings', 'stderr'];
+  const visit = (value: unknown, key: string): unknown => {
+    if (typeof value === 'string') return chosen.includes(key) ? value + HOSTILE : value;
+    if (Array.isArray(value)) return value.map((item) => visit(item, key));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, visit(v, k)]));
+    return value;
+  };
+  return visit(report, '') as T;
+}
+
+describe('the reports', () => {
+  let reports: Awaited<ReturnType<typeof createReports>>;
+  beforeAll(async () => {
+    reports = await createReports();
   });
 
-  it('renders a complete triage markdown report with metrics and merge trains', () => {
-    const report: TriageReport = {
-      repo: 'carlos/pr-triage',
-      toolVersion: '0.1.0',
-      timestamp: '2026-10-14T23:00:00Z',
-      gitVersion: '2.55.0',
-      gitExecutionMode: 'native-trees-2.45+',
-      effectiveGitConfig: {},
-      assumedMergeMethod: 'merge',
-      executionTimeMs: 420,
-      partial: false,
-      skippedPRs: [],
-      reportsByBase: {
-        main: {
-          baseRefName: 'main',
-          baseSha: '1111111111111111111111111111111111111111',
-          baseTreeOid: '2222222222222222222222222222222222222222',
-          diagnostics: [
-            {
-              prNumber: 10,
-              title: 'Clean Feature',
-              author: 'alice',
-              headRepo: 'carlos/pr-triage',
-              headRefName: 'feat-10',
-              baseRefName: 'main',
-              headSha: '3333333333333333333333333333333333333333',
-              baseEvaluation: { status: 'clean', treeOid: '4444444444444444444444444444444444444444' },
-              isNoOp: false,
-              includesCommitsOfPRs: [],
-              subsumedByPRs: [],
-              identicalTreePRs: [],
-              commitsBehindBase: 2,
-              commitsAheadOfBase: 1,
-              isStale: false,
-            },
-            {
-              prNumber: 11,
-              title: 'Empty PR',
-              author: 'bob',
-              headRepo: 'carlos/pr-triage',
-              headRefName: 'feat-11',
-              baseRefName: 'main',
-              headSha: '5555555555555555555555555555555555555555',
-              baseEvaluation: { status: 'clean', treeOid: '2222222222222222222222222222222222222222' },
-              isNoOp: true,
-              includesCommitsOfPRs: [],
-              subsumedByPRs: [],
-              identicalTreePRs: [],
-              commitsBehindBase: 0,
-              commitsAheadOfBase: 1,
-              isStale: false,
-            },
-          ],
-          pairMatrix: [
-            {
-              prA: 10,
-              prB: 12,
-              status: {
-                state: 'evaluated',
-                evaluation: {
-                  status: 'conflict',
-                  treeOid: '6666666666666666666666666666666666666666',
-                  conflicts: [
-                    {
-                      paths: ['src/core.ts'],
-                      rawType: 'CONFLICT (contents)',
-                      category: 'content',
-                      message: 'Merge conflict in src/core.ts',
-                    },
-                  ],
-                },
-              },
-            },
-          ],
-          mergeTrains: [
-            {
-              groupId: 'train-a1b2c3d4',
-              baseRefName: 'main',
-              orderedPrNumbers: [10],
-              combinedTreeOid: '4444444444444444444444444444444444444444',
-              verifiedByRealCommitChain: true,
-              touchedFilesCount: 2,
-            },
-          ],
-        },
-      },
-    };
-
-    const md = MarkdownFormatter.formatReport(report);
-    expect(md).toContain('# 🚦 PR Triage Report');
-    expect(md).toContain('**Git 2.55.0**');
-    expect(md).toContain('## Base Branch: `main`');
-    expect(md).toContain('PRs Analyzed | **2**');
-    expect(md).toContain('### Open PR Diagnostics');
-    expect(md).toContain('💤 **No-Op**');
-    expect(md).toContain('💥 Cross-Conflicts Between Open PRs');
-    expect(md).toContain('| PR Pair | Category | Conflicting Files | Detail |');
-    expect(md).toContain('|---|---|---|---|');
-    expect(md).toContain('#10 ⚔️ #12');
-    expect(md).toContain('Batch 1 (train-a1b2c3d4)</b>: 1 PR ');
-    expect(md).toContain('**Verified by Real Commit Chain:** Yes ✅');
-
-    const consoleOut = ConsoleFormatter.format(report);
-    expect(consoleOut).toContain('PR TRIAGE: carlos/pr-triage');
-    expect(consoleOut).toContain('Git: 2.55.0 (native-trees-2.45+)');
-    expect(consoleOut).toContain('[CLEAN]    #10');
-    expect(consoleOut).toContain('[NO-OP]    #11');
-    expect(consoleOut).toContain('(2 files)');
+  // They are easier to review in tests/snapshots. `npx vitest -u` updates them.
+  it('in Markdown', async () => {
+    await expect(formatTriageMarkdown(reports.triage)).toMatchFileSnapshot('snapshots/analyze.md');
+    await expect(formatMergeQueueMarkdown(reports.queue)).toMatchFileSnapshot('snapshots/check-queue.md');
   });
 
-  it('blocks HTML tags, Markdown links/images, backtick breakouts, trailing backslashes, and malicious paths', () => {
-    const sanitized = MarkdownFormatter.sanitize(
-      '<img src="x"> </details> ![evil](https://evil) `code` foo\\|bar @org/team\nline2'
-    );
-    expect(sanitized).not.toContain('<img');
-    expect(sanitized).not.toContain('</details>');
-    expect(sanitized).toContain('&lt;img');
-    expect(sanitized).toContain('&lt;/details&gt;');
-    expect(sanitized).toContain('\\!\\[evil\\]'.replace('\\!', '!'));
-    expect(sanitized).toContain('\\`code\\`');
-    expect(sanitized).toContain('foo\\\\\\|bar');
-    expect(sanitized).toContain('@\u200borg/team');
-    expect(sanitized).not.toContain('\n');
-
-    const report: TriageReport = {
-      repo: 'owner/repo`</details>',
-      toolVersion: '0.1.0',
-      timestamp: '2026-10-14T23:00:00Z',
-      gitVersion: '2.55.0',
-      gitExecutionMode: 'native-trees-2.45+',
-      effectiveGitConfig: {},
-      assumedMergeMethod: 'merge',
-      executionTimeMs: 10,
-      partial: true,
-      skippedPRs: [{ prNumber: 99, reason: 'mega_pr' }],
-      reportsByBase: {
-        develop: {
-          baseRefName: 'develop',
-          baseSha: '1111111111111111111111111111111111111111',
-          baseTreeOid: '2222222222222222222222222222222222222222',
-          diagnostics: [
-            {
-              prNumber: 20,
-              title: 'Title \x1b[31mred\x1b[0m\r\nspoof',
-              author: 'alice',
-              headRepo: 'owner/repo',
-              headRefName: 'feat-20',
-              baseRefName: 'develop',
-              headSha: '3333333333333333333333333333333333333333',
-              baseEvaluation: { status: 'timeout', timeoutMs: 5000 },
-              isNoOp: false,
-              includesCommitsOfPRs: [],
-              subsumedByPRs: [],
-              identicalTreePRs: [],
-              commitsBehindBase: 0,
-              commitsAheadOfBase: 1,
-              isStale: false,
-            },
-          ],
-          pairMatrix: [
-            {
-              prA: 20,
-              prB: 21,
-              status: {
-                state: 'evaluated',
-                evaluation: {
-                  status: 'conflict',
-                  treeOid: '6666666666666666666666666666666666666666',
-                  conflicts: [
-                    {
-                      paths: ['a`|<script>@org/team\nb'],
-                      rawType: 'CONFLICT (contents)',
-                      category: 'content',
-                      message: 'Conflict in <img src=x>',
-                    },
-                  ],
-                },
-              },
-            },
-          ],
-          mergeTrains: [],
-        },
-      },
-    };
-
-    const md = MarkdownFormatter.formatReport(report);
-    expect(md).toContain('Partial report');
-    expect(md).toContain('Skipped: #99 (mega\\_pr)');
-    expect(md).toContain('`develop`');
-    expect(md).not.toContain('`main`');
-    expect(md).toContain('⏱️ **Timeout** (5000 ms)');
-    expect(md).not.toContain('<script>');
-    expect(md).toContain('&lt;script&gt;');
-    expect(md).toContain('@\u200borg/team');
-    expect(md).not.toContain('`a`');
-    expect(md).not.toContain('<img src=x>');
-
-    const consoleOut = ConsoleFormatter.format(report);
-    expect(consoleOut).toContain('[TIMEOUT]  #20');
-    expect(consoleOut).toContain('[PARTIAL]');
-    expect(consoleOut).not.toContain('\x1b[');
-    expect(consoleOut).not.toContain('\r\nspoof');
+  it('in the console', async () => {
+    await expect(formatTriageConsole(reports.triage)).toMatchFileSnapshot('snapshots/analyze.txt');
+    await expect(formatMergeQueueConsole(reports.queue)).toMatchFileSnapshot('snapshots/check-queue.txt');
   });
 
-  it('truncates oversized Markdown reports safely within maxLength and closes <details> tags', () => {
-    const trains = Array.from({ length: 20 }, (_, i) => ({
-      groupId: `train-${i.toString().padStart(8, '0')}`,
-      baseRefName: 'main',
-      orderedPrNumbers: [i + 1],
-      combinedTreeOid: '4'.repeat(40),
-      verifiedByRealCommitChain: false,
-      touchedFilesCount: 1,
-    }));
+  it('cannot be altered by the text of a pull request', () => {
+    const columns = (line: string) => (line.startsWith('|') ? line.replace(/\\[\\|]/g, '').split('|').length : 0);
+    const { triage, queue } = reports;
+    const markdown = [
+      [formatTriageMarkdown(triage), formatTriageMarkdown(poison(triage))],
+      [formatMergeQueueMarkdown(queue), formatMergeQueueMarkdown(poison(queue))],
+    ];
+    const console = [
+      [formatTriageConsole(triage), formatTriageConsole(poison(triage))],
+      [formatMergeQueueConsole(queue), formatMergeQueueConsole(poison(queue))],
+    ];
 
-    const report: TriageReport = {
-      repo: 'owner/repo',
-      toolVersion: '0.1.0',
-      timestamp: '2026-10-14T23:00:00Z',
-      gitVersion: '2.55.0',
-      gitExecutionMode: 'native-trees-2.45+',
-      effectiveGitConfig: {},
-      assumedMergeMethod: 'merge',
-      executionTimeMs: 42,
-      partial: false,
-      skippedPRs: [],
-      reportsByBase: {
-        main: {
-          baseRefName: 'main',
-          baseSha: '1'.repeat(40),
-          baseTreeOid: '2'.repeat(40),
-          diagnostics: [],
-          pairMatrix: [],
-          mergeTrains: trains,
-        },
-      },
-    };
-
-    const md = MarkdownFormatter.formatReport(report, { maxLength: 1000 });
-    expect(md.length).toBeLessThanOrEqual(1000);
-    expect(md).toContain('Output truncated');
-    const opens = (md.match(/<details>/g) ?? []).length;
-    const closes = (md.match(/<\/details>/g) ?? []).length;
-    expect(closes).toBe(opens);
+    for (const [original, poisoned] of [...markdown, ...console]) {
+      expect(poisoned).toContain('admin');
+      expect(poisoned).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]/);
+      expect(poisoned.split('\n').map(columns)).toEqual(original.split('\n').map(columns));
+    }
+    for (const [, poisoned] of markdown) {
+      const outsideCode = poisoned.replace(/`[^`\n]*`/g, '');
+      expect(outsideCode).not.toMatch(/@admin|<img|(?<!\\)\[a|:\/\/|www\.|`/);
+    }
   });
+});
 
-  it('normalizes duplicated git version prefixes and handles singular/plural English labels', () => {
-    const report: TriageReport = {
-      repo: 'owner/repo',
-      toolVersion: '0.1.0',
-      timestamp: '2026-12-21T00:00:00Z',
-      gitVersion: 'git version 2.55.0.windows.2',
-      gitExecutionMode: 'native-trees-2.45+',
-      effectiveGitConfig: {},
-      assumedMergeMethod: 'merge',
-      executionTimeMs: 50,
-      partial: false,
-      skippedPRs: [],
-      reportsByBase: {
-        main: {
-          baseRefName: 'main',
-          baseSha: '1'.repeat(40),
-          baseTreeOid: '2'.repeat(40),
-          partial: false,
-          diagnostics: [
-            {
-              prNumber: 1,
-              title: 'Single conflict',
-              author: 'alice',
-              headRepo: 'owner/repo',
-              headRefName: 'pr-1',
-              baseRefName: 'main',
-              headSha: '3'.repeat(40),
-              baseEvaluation: {
-                status: 'conflict',
-                treeOid: '4'.repeat(40),
-                conflicts: [
-                  {
-                    paths: ['a.ts'],
-                    rawType: 'CONFLICT (content)',
-                    category: 'content',
-                    message: 'Conflict in a.ts',
-                  },
-                ],
-              },
-              isNoOp: false,
-              includesCommitsOfPRs: [],
-              subsumedByPRs: [],
-              identicalTreePRs: [],
-              commitsBehindBase: 1,
-              commitsAheadOfBase: 1,
-              isStale: true,
-            },
-            {
-              prNumber: 2,
-              title: 'Two conflicts',
-              author: 'bob',
-              headRepo: 'owner/repo',
-              headRefName: 'pr-2',
-              baseRefName: 'main',
-              headSha: '5'.repeat(40),
-              baseEvaluation: {
-                status: 'conflict',
-                treeOid: '6'.repeat(40),
-                conflicts: [
-                  {
-                    paths: ['a.ts'],
-                    rawType: 'CONFLICT (content)',
-                    category: 'content',
-                    message: 'Conflict in a.ts',
-                  },
-                  {
-                    paths: ['b.ts'],
-                    rawType: 'CONFLICT (content)',
-                    category: 'content',
-                    message: 'Conflict in b.ts',
-                  },
-                ],
-              },
-              isNoOp: false,
-              includesCommitsOfPRs: [],
-              subsumedByPRs: [],
-              identicalTreePRs: [],
-              commitsBehindBase: 3,
-              commitsAheadOfBase: 1,
-              isStale: true,
-            },
-          ],
-          pairMatrix: [],
-          mergeTrains: [
-            {
-              groupId: 'train-one',
-              baseRefName: 'main',
-              orderedPrNumbers: [10],
-              combinedTreeOid: '7'.repeat(40),
-              verifiedByRealCommitChain: false,
-              touchedFilesCount: 1,
-            },
-            {
-              groupId: 'train-two',
-              baseRefName: 'main',
-              orderedPrNumbers: [11, 12],
-              combinedTreeOid: '8'.repeat(40),
-              verifiedByRealCommitChain: true,
-              touchedFilesCount: 3,
-            },
-          ],
-        },
-      },
-    };
+it('long lists of files are cut', () => {
+  const files = Array.from({ length: 12 }, (_, i) => `${i}.ts`);
+  expect(listFiles(files, (file) => `<${file}>`)).toMatch(/^<0\.ts>, .*<9\.ts> and 2 more$/);
+  expect(listFiles(files.slice(0, 2))).toBe('0.ts, 1.ts');
+});
 
-    const md = MarkdownFormatter.formatReport(report);
-    expect(md).toContain('**Git 2.55.0.windows.2**');
-    expect(md).not.toMatch(/Git\s+git\s+version/i);
-    expect(md).toContain('💥 **Conflict** (1 file)');
-    expect(md).toContain('💥 **Conflict** (2 files)');
-    expect(md).toContain('*Stale (1 commit behind)*');
-    expect(md).toContain('*Stale (3 commits behind)*');
-    expect(md).toContain('Batch 1 (train-one)</b>: 1 PR ');
-    expect(md).toContain('Batch 2 (train-two)</b>: 2 PRs ');
+describe('truncateLines', () => {
+  const report = Array.from({ length: 50 }, (_, i) => `| ñ ${i} |`).join('\n');
 
-    const consoleOut = ConsoleFormatter.format(report);
-    expect(consoleOut).toContain('Git: 2.55.0.windows.2 (native-trees-2.45+)');
-    expect(consoleOut).not.toMatch(/Git:\s+git\s+version/i);
-    expect(consoleOut).toContain('(1 file)');
-    expect(consoleOut).toContain('(3 files)');
-
-    const upperReport: TriageReport = { ...report, gitVersion: '  GIT VERSION 2.45.4' };
-    expect(MarkdownFormatter.formatReport(upperReport)).toContain('**Git 2.45.4**');
-    expect(ConsoleFormatter.format(upperReport)).toContain('Git: 2.45.4 ');
+  it.each([
+    ['characters', (text: string) => text.length],
+    ['bytes', (text: string) => Buffer.byteLength(text)],
+  ])('keeps whole lines, up to a limit in %s', (_unit, size) => {
+    expect(truncateLines(report, size(report), size)).toBe(report);
+    const cut = truncateLines(report, 200, size);
+    expect(size(cut)).toBeLessThanOrEqual(200);
+    const [table, notice] = cut.split('\n\n');
+    expect(report.startsWith(`${table}\n`)).toBe(true);
+    expect(notice).toContain('The report was cut here');
   });
 });
