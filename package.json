@@ -6,7 +6,7 @@
   "exports": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "pr-triage": "./dist/cli/index.js"
+    "pr-triage": "dist/cli/index.js"
   },
   "keywords": [
     "git",

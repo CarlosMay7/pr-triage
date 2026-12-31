@@ -36,14 +36,14 @@ $ pr-triage analyze
 You need Node.js 22 or later, Git 2.39 or later, and a clone of the repository.
 
 ```bash
-npx --allow-git=root github:CarlosMay7/pr-triage analyze
+npx @carlosmay7/pr-triage analyze
 ```
 
 ```bash
-npx --allow-git=root github:CarlosMay7/pr-triage check-queue --pr 42
+npx @carlosmay7/pr-triage check-queue --pr 42
 ```
 
-`--allow-git=root` lets npm 12 install from GitHub; the older versions ignore it. The token is read from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`. These are the options that you may need; `--help` has all of them, with the exit codes:
+The token is read from `GITHUB_TOKEN`, `GH_TOKEN` or `gh auth token`. These are the options that you may need; `--help` has all of them, with the exit codes:
 
 | Option | When to use it |
 |---|---|
